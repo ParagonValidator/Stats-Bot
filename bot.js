@@ -1,6 +1,16 @@
 const { TelegramBot } = require('node-telegram-bot-api');
 const { Connection, PublicKey, LAMPORTS_PER_SOL } = require('@solana/web3.js');
 require('dotenv').config();
+const {
+  parseAllowedChatIds,
+  isAllowedChat,
+  mapWithConcurrency,
+  fetchSlotRewards,
+  skippedCountIsConsistent,
+  summarizeRewards,
+  nextSlotText,
+  formatSeconds,
+} = require('./lib');
 
 const bot = new TelegramBot(process.env.TELEGRAM_TOKEN, { polling: true });
 
@@ -13,12 +23,47 @@ const fallbackSlotTimeSeconds = 0.2;
 const autoDeleteTimer = 60_000;
 
 const keepMessages = process.env.KEEP_MESSAGES === 'true';
+const getBlockConcurrency = 5;
+const maxListedSlots = 50;
+
+const allowedChats = parseAllowedChatIds(process.env.ALLOWED_CHAT_IDS);
+if (allowedChats === null) {
+  console.log('Warning: ALLOWED_CHAT_IDS is "*", the bot answers every chat');
+} else if (allowedChats.size === 0) {
+  console.log('Warning: ALLOWED_CHAT_IDS is not set, the bot answers no chat');
+}
+
+function checkChat(chatId) {
+  if (isAllowedChat(allowedChats, chatId)) {
+    return true;
+  }
+  console.log(`Ignored request from chat ${chatId} (not in ALLOWED_CHAT_IDS)`);
+  return false;
+}
+
+// One rewards fetch at a time: concurrent presses share it instead of each sending ~230 getBlock
+let rewardsInFlight = null;
+function fetchMissingSlots(connection, slots) {
+  if (!rewardsInFlight) {
+    rewardsInFlight = mapWithConcurrency(slots, getBlockConcurrency, (slot) =>
+      fetchSlotRewards(connection, slot)
+    ).finally(() => {
+      rewardsInFlight = null;
+    });
+  }
+  return rewardsInFlight;
+}
 
 let currentEpoch = null;
 let rewardsMap = new Map();
 
 bot.onText(/\/start/, (msg) => {
   const chatId = msg.chat.id;
+  if (!checkChat(chatId)) {
+    // Costs no RPC call, and tells the owner which id to add
+    bot.sendMessage(chatId, `Chat ${chatId} is not authorized: add it to ALLOWED_CHAT_IDS.`);
+    return;
+  }
   const validatorName = process.env.VALIDATOR_NAME ? process.env.VALIDATOR_NAME : 'Operators';
   const welcomeMessage = `👋 Welcome ${validatorName}!\n\nPlease choose an option below:`;
 
@@ -40,9 +85,12 @@ bot.onText(/\/start/, (msg) => {
 });
 
 bot.on('callback_query', async (query) => {
-  const chatId = query.message.chat.id;
+  const chatId = query.message?.chat?.id;
   const command = query.data;
   await bot.answerCallbackQuery(query.id);
+  if (chatId === undefined || !checkChat(chatId)) {
+    return;
+  }
 
   if (command === 'balances') {
     try {
@@ -110,74 +158,78 @@ bot.on('callback_query', async (query) => {
       if (epochInfo.epoch !== currentEpoch) {
         currentEpoch = epochInfo.epoch;
         rewardsMap.clear();
-        leaderSlots.filter((slotIndex) => {
-          rewardsMap.set(slotIndex + baseSlot, 0);
-        });
       }
 
-      const rewards = await Promise.all(
-        Array.from(rewardsMap)
-          .filter(([key, _value]) => key < epochInfo.slotIndex + baseSlot)
-          .map(async ([key, value]) => {
-            if (value === 0) {
-              try {
-                const slotInfo = await connection.getBlock(key, {
-                  rewards: true,
-                  maxSupportedTransactionVersion: 0,
-                  transactionDetails: 'none',
-                });
-                return {
-                  slot: key,
-                  rewards:
-                    (slotInfo?.rewards.find((reward) => reward.rewardType === 'Fee')?.lamports ||
-                      0) /
-                    10 ** 9,
-                };
-              } catch (e) {
-                return { slot: key, rewards: 0 };
-              }
-            }
-            return { slot: key, rewards: value };
-          })
+      // Leader slots already passed; produced and skipped results are cached, unknown ones
+      // (RPC errors, unconfirmed blocks) are retried on the next call
+      const pastSlots = leaderSlots
+        .map((slotIndex) => slotIndex + baseSlot)
+        .filter((slot) => slot < epochInfo.slotIndex + baseSlot);
+      const fetched = await fetchMissingSlots(
+        connection,
+        pastSlots.filter((slot) => !rewardsMap.has(slot))
       );
-      rewards.forEach((item) => {
-        rewardsMap.set(item.slot, item.rewards);
+      const fetchedBySlot = new Map(fetched.map((item) => [item.slot, item]));
+      const results = pastSlots.map(
+        (slot) => rewardsMap.get(slot) || fetchedBySlot.get(slot) || { slot, status: 'unknown' }
+      );
+
+      // Authoritative skipped count, also used to cross-check the per-slot classification
+      let rpcSkipped = null;
+      let leaderSlotsSoFar = null;
+      try {
+        const blockProduction = await connection.getBlockProduction({
+          identity: process.env.IDENTITY_ADDRESS,
+        });
+        const [slotsSoFar, blocksProduced] = blockProduction.value.byIdentity[
+          process.env.IDENTITY_ADDRESS
+        ] || [0, 0];
+        leaderSlotsSoFar = slotsSoFar;
+        rpcSkipped = slotsSoFar - blocksProduced;
+      } catch (e) {
+        console.log(e);
+      }
+      const skippedTrusted = skippedCountIsConsistent(results, rpcSkipped);
+
+      fetched
+        .filter(
+          (item) => item.status === 'produced' || (item.status === 'skipped' && skippedTrusted)
+        )
+        .forEach((item) => rewardsMap.set(item.slot, item));
+
+      const summary = summarizeRewards(results, {
+        totalLeaderSlots: leaderSlots.length,
+        mevBalance,
       });
 
-      const totalRewards = rewards.reduce((curr, prev) => curr + prev.rewards, 0);
+      const skippedHeader =
+        rpcSkipped === null
+          ? `\nSkipped Slots (${summary.skipped.length}):`
+          : `\nSkipped Slots (${rpcSkipped}/${leaderSlotsSoFar}):`;
+      const lines = ['Best Slots:']
+        .concat(summary.bestSlots.map((item) => `${item.slot}: ${item.rewards.toFixed(4)} SOL`))
+        .concat(skippedHeader)
+        .concat(summary.skipped.slice(0, maxListedSlots).map((item) => `${item.slot}`));
+      if (summary.skipped.length > maxListedSlots) {
+        lines.push(`... and ${summary.skipped.length - maxListedSlots} more`);
+      }
+      if (!skippedTrusted) {
+        lines.push('⚠️ The RPC reports fewer skipped slots than listed, some may be missing data');
+      }
+      if (summary.unknown.length > 0) {
+        lines.push(
+          `\n⚠️ ${summary.unknown.length} slots couldn't be fetched (RPC error), try again`
+        );
+      }
 
-      const failedSlots = rewards.filter((item) => item.rewards === 0);
-      const bestSlots = rewards
-        .sort((a, b) => b.rewards - a.rewards) // Sort by rewards in descending order
-        .slice(0, 50); // Take the top 50
-
-      const remainingSlots = leaderSlots.length - rewards.length;
-
-      const averageRewards = totalRewards / rewards.filter((obj) => obj.rewards > 0).length;
-      const estimatedFutureRewards = remainingSlots * averageRewards;
-      const estimatedTotalRewards = totalRewards + estimatedFutureRewards;
-
-      const averageMEV = mevBalance / rewards.filter((obj) => obj.rewards > 0).length;
-      const estimatedFutureMEV = remainingSlots * averageMEV;
-      const estimatedTotalMEV = mevBalance + estimatedFutureMEV;
-
-      const firstLines = ['Best Slots:']
-        .concat(bestSlots.map((item) => `${item.slot}: ${item.rewards.toFixed(4)} SOL`))
-        .concat(`\nFailed Slots:`)
-        .concat(failedSlots.map((item) => `${item.slot}: ${item.rewards.toFixed(4)} SOL`));
-
-      const message = firstLines
+      const message = lines
         .join('\n')
-        .concat(`\n\nTotal BR: ${totalRewards.toFixed(4)} SOL`)
-        .concat(`\nAvg Rewards/Slot: ${averageRewards.toFixed(4)} SOL`)
-        .concat(`\nEstimated Total Rewards: ${estimatedTotalRewards.toFixed(4)} SOL`)
+        .concat(`\n\nTotal BR: ${summary.totalRewards.toFixed(4)} SOL`)
+        .concat(`\nAvg Rewards/Slot: ${summary.averageRewards.toFixed(4)} SOL`)
+        .concat(`\nEstimated Total Rewards: ${summary.estimatedTotalRewards.toFixed(4)} SOL`)
         .concat(`\n\nTotal MEV: ${mevBalance.toFixed(4)} SOL`)
-        .concat(
-          `\nAvg MEV/Slot: ${(mevBalance / rewards.filter((obj) => obj.rewards > 0).length).toFixed(
-            4
-          )} SOL`
-        )
-        .concat(`\nEstimated Total MEV: ${estimatedTotalMEV.toFixed(4)} SOL`);
+        .concat(`\nAvg MEV/Slot: ${summary.averageMEV.toFixed(4)} SOL`)
+        .concat(`\nEstimated Total MEV: ${summary.estimatedTotalMEV.toFixed(4)} SOL`);
 
       bot.sendMessage(chatId, message).then((sentMessage) => {
         const messageId = sentMessage.message_id;
@@ -207,7 +259,6 @@ bot.on('callback_query', async (query) => {
       const epochInfo = await connection.getEpochInfo();
       const actualSlot = epochInfo.slotIndex;
       const leaderSlots = leaderSchedule[process.env.IDENTITY_ADDRESS] || [];
-      const nextSlot = findSmallestGreaterThanX(leaderSlots, actualSlot);
       const remainingSlots = epochInfo.slotsInEpoch - epochInfo.slotIndex;
       const { current } = await connection.getVoteAccounts();
       const slotTimeAvgSeconds = await getSlotTimeAvgSeconds(connection);
@@ -218,8 +269,10 @@ bot.on('callback_query', async (query) => {
           chatId,
           `Epoch: ${epochInfo.epoch}\nLeader Slots: ${leaderSlots?.length || 0}\nRemaining Slots: ${
             leaderSlots.filter((num) => num > actualSlot).length
-          }\nNext Slot in: ~${formatSeconds(
-            parseInt((nextSlot - actualSlot) * slotTimeAvgSeconds)
+          }\nNext Slot in: ${nextSlotText(
+            leaderSlots,
+            actualSlot,
+            slotTimeAvgSeconds
           )}\nRemaining Time: ${formatSeconds(
             Math.floor(remainingSlots * slotTimeAvgSeconds)
           )}\n\nActive Stake: ${new Intl.NumberFormat('en-US', {
@@ -434,55 +487,4 @@ async function getSlotTimeAvgSeconds(connection) {
     console.log(e);
     return fallbackSlotTimeSeconds;
   }
-}
-
-function formatSeconds(seconds) {
-  var days = Math.floor(seconds / (3600 * 24));
-  var hours = Math.floor((seconds % (3600 * 24)) / 3600);
-  var minutes = Math.floor((seconds % 3600) / 60);
-  var secondsLeft = seconds % 60;
-
-  var result = '';
-  if (days > 0) {
-    result += days + 'd ';
-  }
-  if (hours > 0) {
-    result += hours + 'h ';
-  }
-  if (minutes > 0) {
-    result += minutes + 'm ';
-  }
-  if (secondsLeft > 0) {
-    result += secondsLeft + 's';
-  }
-
-  return result.trim();
-}
-
-function findSmallestGreaterThanX(array, x) {
-  // Filter the array to get only numbers greater than X
-  const filteredArray = array.filter((num) => num > x);
-
-  // If there are no numbers greater than X, return null
-  if (filteredArray.length === 0) {
-    return null;
-  }
-
-  // Find the smallest number greater than X
-  return Math.min(...filteredArray);
-}
-
-function calculateMedianRewards(rewards) {
-  const nonZeroRewards = rewards
-    .filter((item) => item.rewards > 0)
-    .map((item) => item.rewards)
-    .sort((a, b) => a - b);
-
-  if (nonZeroRewards.length === 0) return 0;
-
-  const mid = Math.floor(nonZeroRewards.length / 2);
-  if (nonZeroRewards.length % 2 === 0) {
-    return (nonZeroRewards[mid - 1] + nonZeroRewards[mid]) / 2;
-  }
-  return nonZeroRewards[mid];
 }

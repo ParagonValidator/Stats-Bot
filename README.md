@@ -34,6 +34,8 @@ yarn
 Before running the bot, you need to set up your environment variables. Copy the `.env.example` file and rename it to `.env`. Fill in the required values for the environment variables listed in the file.  
 The telegram token can be generated using [BotFather](https://core.telegram.org/bots/tutorial#introduction)
 
+`ALLOWED_CHAT_IDS` is a comma-separated list of the chat IDs allowed to use the bot (`*` allows every chat). When it is empty the bot answers no chat: send `/start` and the bot replies with the chat ID to add.
+
 ## Running the Bot
 
 Once you have installed the dependencies and configured the environment variables, you can start the bot by running:
