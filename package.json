@@ -8,13 +8,15 @@
   },
   "author": "",
   "license": "ISC",
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
-    "@solana/web3.js": "^1.91.2",
-    "dotenv": "^16.4.5",
-    "node-fetch": "^2.7.0",
-    "node-telegram-bot-api": "^0.65.1"
+    "@solana/web3.js": "^1.99.0",
+    "dotenv": "^16.6.1",
+    "node-telegram-bot-api": "^1.2.0"
   },
   "devDependencies": {
-    "prettier": "^3.5.1"
+    "prettier": "^3.10.2"
   }
 }

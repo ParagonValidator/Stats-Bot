@@ -1,11 +1,15 @@
-const TelegramBot = require('node-telegram-bot-api');
-const fetch = require('node-fetch');
+const { TelegramBot } = require('node-telegram-bot-api');
 const { Connection, PublicKey, LAMPORTS_PER_SOL } = require('@solana/web3.js');
 require('dotenv').config();
 
 const bot = new TelegramBot(process.env.TELEGRAM_TOKEN, { polling: true });
 
-const slotTimeAvgSeconds = 0.4;
+// Telegram calls return native promises: an unhandled failure (e.g. deleting a message someone
+// already removed) would otherwise crash the process instead of being logged
+process.on('unhandledRejection', (e) => console.log(e));
+
+// Fallback only: the real average is measured on-chain in getSlotTimeAvgSeconds()
+const fallbackSlotTimeSeconds = 0.2;
 const autoDeleteTimer = 60_000;
 
 const keepMessages = process.env.KEEP_MESSAGES === 'true';
@@ -47,7 +51,11 @@ bot.on('callback_query', async (query) => {
       const identityBalance = await connection.getBalance(
         new PublicKey(process.env.IDENTITY_ADDRESS)
       );
-      const voteBalance = await connection.getBalance(new PublicKey(process.env.VOTE_ADDRESS));
+      // Withdrawable vote balance: total lamports minus the rent-exempt minimum, read on-chain
+      // because the rent rate can change
+      const voteAccount = await connection.getAccountInfo(new PublicKey(process.env.VOTE_ADDRESS));
+      const voteRent = await connection.getMinimumBalanceForRentExemption(voteAccount.data.length);
+      const voteBalance = Math.max(voteAccount.lamports - voteRent, 0);
 
       bot
         .sendMessage(
@@ -202,6 +210,7 @@ bot.on('callback_query', async (query) => {
       const nextSlot = findSmallestGreaterThanX(leaderSlots, actualSlot);
       const remainingSlots = epochInfo.slotsInEpoch - epochInfo.slotIndex;
       const { current } = await connection.getVoteAccounts();
+      const slotTimeAvgSeconds = await getSlotTimeAvgSeconds(connection);
       const validator = current.find((v) => v.votePubkey === process.env.VOTE_ADDRESS);
 
       bot
@@ -245,14 +254,7 @@ bot.on('callback_query', async (query) => {
         `https://api.stakewiz.com/validator/${process.env.VOTE_ADDRESS}`
       );
       if (!response.ok) {
-        throw new Error('Failed to fetch data').then((sentMessage) => {
-          const messageId = sentMessage.message_id;
-          setTimeout(() => {
-            if (!keepMessages) {
-              bot.deleteMessage(chatId, messageId);
-            }
-          }, autoDeleteTimer);
-        });
+        throw new Error('Failed to fetch data');
       }
       const data = await response.json();
       bot
@@ -420,6 +422,19 @@ bot.on('callback_query', async (query) => {
     }
   }
 });
+
+// Average slot time over the last ~10 minutes, from the RPC's performance samples
+async function getSlotTimeAvgSeconds(connection) {
+  try {
+    const samples = await connection.getRecentPerformanceSamples(10);
+    const slots = samples.reduce((acc, s) => acc + s.numSlots, 0);
+    const seconds = samples.reduce((acc, s) => acc + s.samplePeriodSecs, 0);
+    return slots > 0 ? seconds / slots : fallbackSlotTimeSeconds;
+  } catch (e) {
+    console.log(e);
+    return fallbackSlotTimeSeconds;
+  }
+}
 
 function formatSeconds(seconds) {
   var days = Math.floor(seconds / (3600 * 24));

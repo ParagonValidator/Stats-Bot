@@ -5,7 +5,7 @@ This JavaScript bot is designed to have some stats and infos for your validator.
 
 ## Installation
 
-First, ensure you have Node.js installed on your machine. You can download it [here](https://nodejs.org/).
+First, ensure you have Node.js 18 or newer installed on your machine. You can download it [here](https://nodejs.org/).
 
 Next, clone this repository to your local machine:
 
