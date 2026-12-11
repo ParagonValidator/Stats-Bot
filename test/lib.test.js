@@ -5,7 +5,6 @@ const {
   isAllowedChat,
   mapWithConcurrency,
   fetchSlotRewards,
-  skippedCountIsConsistent,
   summarizeRewards,
   nextSlotText,
   formatSeconds,
@@ -111,17 +110,15 @@ test('fetchSlotRewards: rate limits and network errors are unknown, never skippe
   }
 });
 
-test('summarizeRewards: averages use produced slots only and unknown slots are not failures', () => {
-  const s = summarizeRewards(
-    [
-      { slot: 1, status: 'produced', rewards: 0.01 },
-      { slot: 2, status: 'produced', rewards: 0.03 },
-      { slot: 3, status: 'produced', rewards: 0 },
-      { slot: 4, status: 'skipped' },
-      { slot: 5, status: 'unknown' },
-    ],
-    { totalLeaderSlots: 10, mevBalance: 0.06 }
-  );
+test('summarizeRewards: unknown slots are neither failures nor zero-value slots', () => {
+  const results = [
+    { slot: 1, status: 'produced', rewards: 0.01 },
+    { slot: 2, status: 'produced', rewards: 0.03 },
+    { slot: 3, status: 'produced', rewards: 0 },
+    { slot: 4, status: 'skipped' },
+    { slot: 5, status: 'unknown' },
+  ];
+  const s = summarizeRewards(results, { totalLeaderSlots: 10, mevBalance: 0.06 });
   assert.deepStrictEqual(
     s.skipped.map((x) => x.slot),
     [4]
@@ -133,15 +130,25 @@ test('summarizeRewards: averages use produced slots only and unknown slots are n
   assert.strictEqual(s.producedCount, 3);
   assert.ok(Math.abs(s.totalRewards - 0.04) < 1e-12);
   assert.ok(Math.abs(s.averageRewards - 0.04 / 3) < 1e-12);
-  assert.ok(Math.abs(s.averageMEV - 0.02) < 1e-12);
   // 10 leader slots, 5 already passed (whatever their status): 5 left
   assert.strictEqual(s.remainingSlots, 5);
-  assert.ok(Math.abs(s.estimatedTotalRewards - (0.04 + (5 * 0.04) / 3)) < 1e-12);
-  assert.ok(Math.abs(s.estimatedTotalMEV - (0.06 + 5 * 0.02)) < 1e-12);
+  // the unknown slot is estimated like a future slot instead of counting as 0
+  assert.ok(Math.abs(s.estimatedTotalRewards - (0.04 + (6 * 0.04) / 3)) < 1e-12);
+  // the tip balance covers every produced block, the unknown one included (3 + 1)
+  assert.ok(Math.abs(s.averageMEV - 0.06 / 4) < 1e-12);
+  assert.ok(Math.abs(s.estimatedTotalMEV - (0.06 + (5 * 0.06) / 4)) < 1e-12);
   assert.deepStrictEqual(
     s.bestSlots.map((x) => x.slot),
     [2, 1, 3]
   );
+
+  // with getBlockProduction's count, MEV/slot uses the real number of produced blocks
+  const withRpc = summarizeRewards(results, {
+    totalLeaderSlots: 10,
+    mevBalance: 0.06,
+    blocksProduced: 5,
+  });
+  assert.ok(Math.abs(withRpc.averageMEV - 0.06 / 5) < 1e-12);
 });
 
 test('summarizeRewards: no produced slot yet gives zeros, not NaN', () => {
@@ -152,17 +159,6 @@ test('summarizeRewards: no produced slot yet gives zeros, not NaN', () => {
   assert.strictEqual(s.averageRewards, 0);
   assert.strictEqual(s.averageMEV, 0);
   assert.strictEqual(s.estimatedTotalRewards, 0);
-});
-
-test('skippedCountIsConsistent: skipped results must not exceed the RPC block production count', () => {
-  const results = [
-    { slot: 1, status: 'skipped' },
-    { slot: 2, status: 'skipped' },
-    { slot: 3, status: 'produced', rewards: 0.01 },
-  ];
-  assert.strictEqual(skippedCountIsConsistent(results, 2), true);
-  assert.strictEqual(skippedCountIsConsistent(results, 1), false);
-  assert.strictEqual(skippedCountIsConsistent(results, null), true);
 });
 
 test('nextSlotText: time to the next leader slot', () => {

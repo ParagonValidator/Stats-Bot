@@ -54,14 +54,125 @@ async function fetchSlotRewards(connection, slot) {
   }
 }
 
-// Skipped-slot errors can also mean "missing from this RPC's storage": only trust them when they
-// don't exceed the skipped count reported by getBlockProduction
-function skippedCountIsConsistent(results, rpcSkippedCount) {
+// Skipped-slot errors can also mean "missing from this RPC's storage", so skipped results are
+// only cached when nothing is unknown and they match getBlockProduction's count exactly
+function skippedResultsCacheable(results, production) {
+  if (production === null || results.some((item) => item.status === 'unknown')) {
+    return false;
+  }
   const skipped = results.filter((item) => item.status === 'skipped').length;
-  return rpcSkippedCount === null || skipped <= rpcSkippedCount;
+  return skipped === production.leaderSlots - production.blocksProduced;
 }
 
-function summarizeRewards(results, { totalLeaderSlots, mevBalance }) {
+// Per-epoch cache of leader slot results, shared by every press. One getBlock batch runs at a
+// time: a press joins the running batch, then fetches only what is still missing.
+function createRewardsTracker({ concurrency = 5 } = {}) {
+  let epoch = null;
+  const cache = new Map();
+  let inFlight = null;
+
+  // Leader schedule and epoch info read from the same epoch
+  async function readEpoch(connection, identity) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const epochInfo = await connection.getEpochInfo();
+      const schedule = await connection.getLeaderSchedule();
+      const check = await connection.getEpochInfo();
+      if (check.epoch === epochInfo.epoch) {
+        return { epochInfo, leaderSlots: schedule?.[identity] || [] };
+      }
+    }
+    throw new Error('The epoch kept changing while reading the leader schedule');
+  }
+
+  // Leader slots and produced blocks from the epoch start to lastSlot, or null if unavailable
+  async function readProduction(connection, identity, firstSlot, lastSlot) {
+    if (lastSlot < firstSlot) {
+      return { leaderSlots: 0, blocksProduced: 0 };
+    }
+    try {
+      const res = await connection.getBlockProduction({ identity, range: { firstSlot, lastSlot } });
+      const [leaderSlots, blocksProduced] = res.value.byIdentity[identity] || [0, 0];
+      return { leaderSlots, blocksProduced };
+    } catch (e) {
+      console.log(`getBlockProduction failed: ${e?.message}`);
+      return null;
+    }
+  }
+
+  async function collect(connection, identity) {
+    const { epochInfo, leaderSlots } = await readEpoch(connection, identity);
+    const baseSlot = epochInfo.absoluteSlot - epochInfo.slotIndex;
+    const pastSlots = leaderSlots
+      .map((slotIndex) => slotIndex + baseSlot)
+      .filter((slot) => slot < epochInfo.absoluteSlot);
+    const production = await readProduction(
+      connection,
+      identity,
+      baseSlot,
+      epochInfo.absoluteSlot - 1
+    );
+
+    while (inFlight) {
+      await inFlight;
+    }
+    // No await from here until inFlight is set, so two presses can't both start a batch
+    if (epoch === null || epochInfo.epoch > epoch) {
+      epoch = epochInfo.epoch;
+      cache.clear();
+    }
+    const useCache = epochInfo.epoch === epoch; // false for a press still on an older epoch
+    const cached = (slot) => (useCache ? cache.get(slot) : undefined);
+    const missing = pastSlots.filter((slot) => !cached(slot));
+
+    let fetched = [];
+    if (missing.length > 0) {
+      const run = (async () => {
+        const results = await mapWithConcurrency(missing, concurrency, async (slot) => {
+          const result = await fetchSlotRewards(connection, slot);
+          if (useCache && result.status === 'produced') {
+            cache.set(slot, result);
+          }
+          return result;
+        });
+        const bySlot = new Map(results.map((item) => [item.slot, item]));
+        const all = pastSlots.map((slot) => bySlot.get(slot) || cached(slot));
+        if (useCache && skippedResultsCacheable(all, production)) {
+          results
+            .filter((item) => item.status === 'skipped')
+            .forEach((item) => cache.set(item.slot, item));
+        }
+        return results;
+      })();
+      const done = run
+        .catch(() => {})
+        .then(() => {
+          if (inFlight === done) {
+            inFlight = null;
+          }
+        });
+      inFlight = done;
+      fetched = await run;
+    }
+
+    const fetchedBySlot = new Map(fetched.map((item) => [item.slot, item]));
+    const results = pastSlots.map(
+      (slot) => fetchedBySlot.get(slot) || cached(slot) || { slot, status: 'unknown' }
+    );
+    const skippedCount = results.filter((item) => item.status === 'skipped').length;
+    return {
+      epochInfo,
+      leaderSlots,
+      results,
+      production,
+      skippedConsistent:
+        production === null || skippedCount <= production.leaderSlots - production.blocksProduced,
+    };
+  }
+
+  return { collect };
+}
+
+function summarizeRewards(results, { totalLeaderSlots, mevBalance, blocksProduced = null }) {
   const produced = results.filter((item) => item.status === 'produced');
   const skipped = results.filter((item) => item.status === 'skipped');
   const unknown = results.filter((item) => item.status === 'unknown');
@@ -69,7 +180,9 @@ function summarizeRewards(results, { totalLeaderSlots, mevBalance }) {
   const totalRewards = produced.reduce((acc, item) => acc + item.rewards, 0);
   const producedCount = produced.length;
   const averageRewards = producedCount > 0 ? totalRewards / producedCount : 0;
-  const averageMEV = producedCount > 0 ? mevBalance / producedCount : 0;
+  // The tip balance covers every produced block, including the ones we couldn't fetch
+  const mevBlocks = blocksProduced ?? producedCount + unknown.length;
+  const averageMEV = mevBlocks > 0 ? mevBalance / mevBlocks : 0;
   const remainingSlots = Math.max(totalLeaderSlots - results.length, 0);
 
   return {
@@ -81,7 +194,8 @@ function summarizeRewards(results, { totalLeaderSlots, mevBalance }) {
     averageRewards,
     averageMEV,
     remainingSlots,
-    estimatedTotalRewards: totalRewards + remainingSlots * averageRewards,
+    // Unknown slots are estimated like future ones instead of counting as 0
+    estimatedTotalRewards: totalRewards + (remainingSlots + unknown.length) * averageRewards,
     estimatedTotalMEV: mevBalance + remainingSlots * averageMEV,
   };
 }
@@ -128,7 +242,7 @@ module.exports = {
   isAllowedChat,
   mapWithConcurrency,
   fetchSlotRewards,
-  skippedCountIsConsistent,
+  createRewardsTracker,
   summarizeRewards,
   nextSlotText,
   formatSeconds,

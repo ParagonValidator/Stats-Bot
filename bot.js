@@ -4,9 +4,7 @@ require('dotenv').config();
 const {
   parseAllowedChatIds,
   isAllowedChat,
-  mapWithConcurrency,
-  fetchSlotRewards,
-  skippedCountIsConsistent,
+  createRewardsTracker,
   summarizeRewards,
   nextSlotText,
   formatSeconds,
@@ -23,7 +21,6 @@ const fallbackSlotTimeSeconds = 0.2;
 const autoDeleteTimer = 60_000;
 
 const keepMessages = process.env.KEEP_MESSAGES === 'true';
-const getBlockConcurrency = 5;
 const maxListedSlots = 50;
 
 const allowedChats = parseAllowedChatIds(process.env.ALLOWED_CHAT_IDS);
@@ -41,21 +38,8 @@ function checkChat(chatId) {
   return false;
 }
 
-// One rewards fetch at a time: concurrent presses share it instead of each sending ~230 getBlock
-let rewardsInFlight = null;
-function fetchMissingSlots(connection, slots) {
-  if (!rewardsInFlight) {
-    rewardsInFlight = mapWithConcurrency(slots, getBlockConcurrency, (slot) =>
-      fetchSlotRewards(connection, slot)
-    ).finally(() => {
-      rewardsInFlight = null;
-    });
-  }
-  return rewardsInFlight;
-}
-
-let currentEpoch = null;
-let rewardsMap = new Map();
+// At most 5 getBlock in flight, one batch at a time, results cached for the epoch
+const rewardsTracker = createRewardsTracker({ concurrency: 5 });
 
 bot.onText(/\/start/, (msg) => {
   const chatId = msg.chat.id;
@@ -87,7 +71,8 @@ bot.onText(/\/start/, (msg) => {
 bot.on('callback_query', async (query) => {
   const chatId = query.message?.chat?.id;
   const command = query.data;
-  await bot.answerCallbackQuery(query.id);
+  // A press older than the bot's restart can't be answered any more: still handle it
+  await bot.answerCallbackQuery(query.id).catch((e) => console.log(e.message));
   if (chatId === undefined || !checkChat(chatId)) {
     return;
   }
@@ -136,10 +121,8 @@ bot.on('callback_query', async (query) => {
   if (command === 'rewards') {
     try {
       const connection = new Connection(process.env.RPC_URL);
-      const leaderSchedule = await connection.getLeaderSchedule();
-      const epochInfo = await connection.getEpochInfo();
-      const leaderSlots = leaderSchedule[process.env.IDENTITY_ADDRESS] || [];
-      const baseSlot = epochInfo.absoluteSlot - epochInfo.slotIndex;
+      const { epochInfo, leaderSlots, results, production, skippedConsistent } =
+        await rewardsTracker.collect(connection, process.env.IDENTITY_ADDRESS);
 
       const epochBuffer = Buffer.alloc(8); // allocate 8 bytes for u64
       epochBuffer.writeBigUInt64LE(BigInt(epochInfo.epoch));
@@ -155,57 +138,16 @@ bot.on('callback_query', async (query) => {
 
       const mevBalance = ((await connection.getBalance(mevCollector)) || 0) / LAMPORTS_PER_SOL;
 
-      if (epochInfo.epoch !== currentEpoch) {
-        currentEpoch = epochInfo.epoch;
-        rewardsMap.clear();
-      }
-
-      // Leader slots already passed; produced and skipped results are cached, unknown ones
-      // (RPC errors, unconfirmed blocks) are retried on the next call
-      const pastSlots = leaderSlots
-        .map((slotIndex) => slotIndex + baseSlot)
-        .filter((slot) => slot < epochInfo.slotIndex + baseSlot);
-      const fetched = await fetchMissingSlots(
-        connection,
-        pastSlots.filter((slot) => !rewardsMap.has(slot))
-      );
-      const fetchedBySlot = new Map(fetched.map((item) => [item.slot, item]));
-      const results = pastSlots.map(
-        (slot) => rewardsMap.get(slot) || fetchedBySlot.get(slot) || { slot, status: 'unknown' }
-      );
-
-      // Authoritative skipped count, also used to cross-check the per-slot classification
-      let rpcSkipped = null;
-      let leaderSlotsSoFar = null;
-      try {
-        const blockProduction = await connection.getBlockProduction({
-          identity: process.env.IDENTITY_ADDRESS,
-        });
-        const [slotsSoFar, blocksProduced] = blockProduction.value.byIdentity[
-          process.env.IDENTITY_ADDRESS
-        ] || [0, 0];
-        leaderSlotsSoFar = slotsSoFar;
-        rpcSkipped = slotsSoFar - blocksProduced;
-      } catch (e) {
-        console.log(e);
-      }
-      const skippedTrusted = skippedCountIsConsistent(results, rpcSkipped);
-
-      fetched
-        .filter(
-          (item) => item.status === 'produced' || (item.status === 'skipped' && skippedTrusted)
-        )
-        .forEach((item) => rewardsMap.set(item.slot, item));
-
       const summary = summarizeRewards(results, {
         totalLeaderSlots: leaderSlots.length,
         mevBalance,
+        blocksProduced: production?.blocksProduced ?? null,
       });
 
       const skippedHeader =
-        rpcSkipped === null
+        production === null
           ? `\nSkipped Slots (${summary.skipped.length}):`
-          : `\nSkipped Slots (${rpcSkipped}/${leaderSlotsSoFar}):`;
+          : `\nSkipped Slots (${production.leaderSlots - production.blocksProduced}/${production.leaderSlots}):`;
       const lines = ['Best Slots:']
         .concat(summary.bestSlots.map((item) => `${item.slot}: ${item.rewards.toFixed(4)} SOL`))
         .concat(skippedHeader)
@@ -213,7 +155,7 @@ bot.on('callback_query', async (query) => {
       if (summary.skipped.length > maxListedSlots) {
         lines.push(`... and ${summary.skipped.length - maxListedSlots} more`);
       }
-      if (!skippedTrusted) {
+      if (!skippedConsistent) {
         lines.push('⚠️ The RPC reports fewer skipped slots than listed, some may be missing data');
       }
       if (summary.unknown.length > 0) {
