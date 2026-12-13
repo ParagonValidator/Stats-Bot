@@ -1,432 +1,139 @@
 const { TelegramBot } = require('node-telegram-bot-api');
-const { Connection, PublicKey, LAMPORTS_PER_SOL } = require('@solana/web3.js');
+const { Connection } = require('@solana/web3.js');
 require('dotenv').config();
-const {
-  parseAllowedChatIds,
-  isAllowedChat,
-  createRewardsTracker,
-  summarizeRewards,
-  nextSlotText,
-  formatSeconds,
-} = require('./lib');
+const { parseAllowedChatIds, isAllowedChat, createRewardsTracker } = require('./lib');
+const { createDataSource, parseStakeLabels } = require('./data');
+const { createDashboard, parseCommand } = require('./dashboard');
+const { renderView, renderLoading, renderError } = require('./format');
 
-const bot = new TelegramBot(process.env.TELEGRAM_TOKEN, { polling: true });
+const COMMANDS = [
+  { command: 'start', description: 'Open the dashboard' },
+  { command: 'epoch', description: 'Epoch progress and performance' },
+  { command: 'rewards', description: 'Income this epoch: blocks, MEV, inflation, VAT' },
+  { command: 'health', description: 'Voting, commissions and VAT funding' },
+  { command: 'stake', description: 'Stake changes by source' },
+  { command: 'balances', description: 'Identity, vote account and collector' },
+  { command: 'rank', description: 'Stakewiz ranking' },
+];
 
-// Telegram calls return native promises: an unhandled failure (e.g. deleting a message someone
-// already removed) would otherwise crash the process instead of being logged
-process.on('unhandledRejection', (e) => console.log(e));
+// Shown in the dashboard footer; capped so a long name can't crowd the message
+const firstName = (user) => (user?.first_name || user?.username || '').slice(0, 32) || null;
 
-// Fallback only: the real average is measured on-chain in getSlotTimeAvgSeconds()
-const fallbackSlotTimeSeconds = 0.2;
-const autoDeleteTimer = 60_000;
-
-const keepMessages = process.env.KEEP_MESSAGES === 'true';
-const maxListedSlots = 50;
-
-const allowedChats = parseAllowedChatIds(process.env.ALLOWED_CHAT_IDS);
-if (allowedChats === null) {
-  console.log('Warning: ALLOWED_CHAT_IDS is "*", the bot answers every chat');
-} else if (allowedChats.size === 0) {
-  console.log('Warning: ALLOWED_CHAT_IDS is not set, the bot answers no chat');
-}
-
-function checkChat(chatId) {
-  if (isAllowedChat(allowedChats, chatId)) {
-    return true;
-  }
-  console.log(`Ignored request from chat ${chatId} (not in ALLOWED_CHAT_IDS)`);
-  return false;
-}
-
-// At most 5 getBlock in flight, one batch at a time, results cached for the epoch
-const rewardsTracker = createRewardsTracker({ concurrency: 5 });
-
-bot.onText(/\/start/, (msg) => {
-  const chatId = msg.chat.id;
-  if (!checkChat(chatId)) {
-    // Costs no RPC call, and tells the owner which id to add
-    bot.sendMessage(chatId, `Chat ${chatId} is not authorized: add it to ALLOWED_CHAT_IDS.`);
-    return;
-  }
-  const validatorName = process.env.VALIDATOR_NAME ? process.env.VALIDATOR_NAME : 'Operators';
-  const welcomeMessage = `👋 Welcome ${validatorName}!\n\nPlease choose an option below:`;
-
-  bot.sendMessage(chatId, welcomeMessage, {
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: '🔄 Stake Changes', callback_data: 'stakeChanges' },
-          { text: '📊 Ranking', callback_data: 'ranking' },
-        ],
-        [
-          { text: 'ℹ️ Epoch Infos', callback_data: 'epochInfos' },
-          { text: '🎁 Rewards', callback_data: 'rewards' },
-        ],
-        [{ text: '💰 Balances', callback_data: 'balances' }],
-      ],
-    },
+function start(env = process.env) {
+  // No automatic retry on 429: the dashboard decides which edits are worth waiting for
+  const bot = new TelegramBot(env.TELEGRAM_TOKEN, {
+    polling: true,
+    request: { maxRetriesOn429: 0 },
   });
-});
 
-bot.on('callback_query', async (query) => {
-  const chatId = query.message?.chat?.id;
-  const command = query.data;
-  // A press older than the bot's restart can't be answered any more: still handle it
-  await bot.answerCallbackQuery(query.id).catch((e) => console.log(e.message));
-  if (chatId === undefined || !checkChat(chatId)) {
-    return;
+  // Telegram calls return native promises: an unhandled failure would otherwise crash the process
+  process.on('unhandledRejection', (e) => console.log(e));
+
+  const allowedChats = parseAllowedChatIds(env.ALLOWED_CHAT_IDS);
+  if (allowedChats === null) {
+    console.log('Warning: ALLOWED_CHAT_IDS is "*", the bot answers every chat');
+  } else if (allowedChats.size === 0) {
+    console.log('Warning: ALLOWED_CHAT_IDS is not set, the bot answers no chat');
+  }
+  const checkChat = (chatId) => {
+    if (isAllowedChat(allowedChats, chatId)) {
+      return true;
+    }
+    console.log(`Ignored request from chat ${chatId} (not in ALLOWED_CHAT_IDS)`);
+    return false;
+  };
+
+  const { labels, invalid } = parseStakeLabels(env.STAKE_LABELS);
+  if (invalid.length > 0) {
+    console.log(`Warning: ignored STAKE_LABELS entries: ${invalid.join(', ')}`);
   }
 
-  if (command === 'balances') {
-    try {
-      const connection = new Connection(process.env.RPC_URL);
+  const data = createDataSource({
+    connection: new Connection(env.RPC_URL),
+    rpcUrl: env.RPC_URL,
+    votePubkey: env.VOTE_ADDRESS,
+    identity: env.IDENTITY_ADDRESS,
+    stakeLabels: labels,
+    // At most 5 getBlock in flight, one batch at a time, results cached for the epoch
+    rewardsTracker: createRewardsTracker({ concurrency: 5 }),
+  });
 
-      const identityBalance = await connection.getBalance(
-        new PublicKey(process.env.IDENTITY_ADDRESS)
+  const name = env.VALIDATOR_NAME || 'Validator';
+  const dashboard = createDashboard({
+    bot,
+    load: (view) => data[view](),
+    render: {
+      view: (view, viewData, meta) => renderView(view, viewData, { ...meta, name }),
+      loading: renderLoading,
+      error: renderError,
+    },
+    keepMessages: env.KEEP_MESSAGES === 'true',
+  });
+
+  // Commands show up in Telegram's "/" menu, only in the allowed chats
+  const scopes =
+    allowedChats === null
+      ? [undefined]
+      : [...allowedChats].map((id) => ({ type: 'chat', chat_id: id }));
+  for (const scope of scopes) {
+    bot
+      .setMyCommands(COMMANDS, scope ? { scope } : {})
+      .catch((e) =>
+        console.log(`setMyCommands failed for ${scope?.chat_id ?? 'all'}: ${e.message}`)
       );
-      // Withdrawable vote balance: total lamports minus the rent-exempt minimum, read on-chain
-      // because the rent rate can change
-      const voteAccount = await connection.getAccountInfo(new PublicKey(process.env.VOTE_ADDRESS));
-      const voteRent = await connection.getMinimumBalanceForRentExemption(voteAccount.data.length);
-      const voteBalance = Math.max(voteAccount.lamports - voteRent, 0);
+  }
 
-      bot
-        .sendMessage(
-          chatId,
-          `Identity Balance: ${(identityBalance / LAMPORTS_PER_SOL).toFixed(
-            4
-          )} SOL\nVote Balance: ${(voteBalance / LAMPORTS_PER_SOL).toFixed(4)} SOL\n`
-        )
-        .then((sentMessage) => {
-          const messageId = sentMessage.message_id;
-          setTimeout(() => {
-            if (!keepMessages) {
-              bot.deleteMessage(chatId, messageId);
-            }
-          }, autoDeleteTimer);
-        });
-    } catch (e) {
-      console.log(e);
-      bot.sendMessage(chatId, "Error: the action couldn't be processed!").then((sentMessage) => {
-        const messageId = sentMessage.message_id;
-        setTimeout(() => {
-          if (!keepMessages) {
-            bot.deleteMessage(chatId, messageId);
-          }
-        }, autoDeleteTimer);
+  // To ignore "/start@OtherBot" in groups with several bots
+  let username = null;
+  bot
+    .getMe()
+    .then((me) => {
+      username = me.username;
+    })
+    .catch((e) => console.log(`getMe failed: ${e.message}`));
+
+  bot.on('message', (msg) => {
+    const view = parseCommand(msg.text, username);
+    if (!view) {
+      return;
+    }
+    const chatId = msg.chat.id;
+    if (!checkChat(chatId)) {
+      if (view === 'menu') {
+        // Costs no RPC call, and tells the owner which id to add
+        bot
+          .sendMessage(chatId, `Chat ${chatId} is not authorized: add it to ALLOWED_CHAT_IDS.`)
+          .catch((e) => console.log(e.message));
+      }
+      return;
+    }
+    // In a forum group, post in the topic the command came from
+    const sendOptions = msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {};
+    dashboard.command(chatId, view, firstName(msg.from), sendOptions).catch((e) => console.log(e));
+  });
+
+  bot.on('callback_query', (query) => {
+    const chatId = query.message?.chat?.id;
+    let answer = '';
+    if (chatId !== undefined && checkChat(chatId)) {
+      answer = dashboard.tap({
+        chatId,
+        messageId: query.message.message_id,
+        data: query.data,
+        who: firstName(query.from),
       });
     }
-  }
+    // A press older than the bot's restart can't be answered any more: still handled above
+    bot
+      .answerCallbackQuery(query.id, answer ? { text: answer } : {})
+      .catch((e) => console.log(e.message));
+  });
 
-  if (command === 'rewards') {
-    try {
-      const connection = new Connection(process.env.RPC_URL);
-      const { epochInfo, leaderSlots, results, production, skippedConsistent } =
-        await rewardsTracker.collect(connection, process.env.IDENTITY_ADDRESS);
-
-      const epochBuffer = Buffer.alloc(8); // allocate 8 bytes for u64
-      epochBuffer.writeBigUInt64LE(BigInt(epochInfo.epoch));
-
-      const [mevCollector] = PublicKey.findProgramAddressSync(
-        [
-          Buffer.from('TIP_DISTRIBUTION_ACCOUNT'),
-          new PublicKey(process.env.VOTE_ADDRESS).toBuffer(),
-          epochBuffer,
-        ],
-        new PublicKey('4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7')
-      );
-
-      const mevBalance = ((await connection.getBalance(mevCollector)) || 0) / LAMPORTS_PER_SOL;
-
-      const summary = summarizeRewards(results, {
-        totalLeaderSlots: leaderSlots.length,
-        mevBalance,
-        blocksProduced: production?.blocksProduced ?? null,
-      });
-
-      const skippedHeader =
-        production === null
-          ? `\nSkipped Slots (${summary.skipped.length}):`
-          : `\nSkipped Slots (${production.leaderSlots - production.blocksProduced}/${production.leaderSlots}):`;
-      const lines = ['Best Slots:']
-        .concat(summary.bestSlots.map((item) => `${item.slot}: ${item.rewards.toFixed(4)} SOL`))
-        .concat(skippedHeader)
-        .concat(summary.skipped.slice(0, maxListedSlots).map((item) => `${item.slot}`));
-      if (summary.skipped.length > maxListedSlots) {
-        lines.push(`... and ${summary.skipped.length - maxListedSlots} more`);
-      }
-      if (!skippedConsistent) {
-        lines.push('⚠️ The RPC reports fewer skipped slots than listed, some may be missing data');
-      }
-      if (summary.unknown.length > 0) {
-        lines.push(
-          `\n⚠️ ${summary.unknown.length} slots couldn't be fetched (RPC error), try again`
-        );
-      }
-
-      const message = lines
-        .join('\n')
-        .concat(`\n\nTotal BR: ${summary.totalRewards.toFixed(4)} SOL`)
-        .concat(`\nAvg Rewards/Slot: ${summary.averageRewards.toFixed(4)} SOL`)
-        .concat(`\nEstimated Total Rewards: ${summary.estimatedTotalRewards.toFixed(4)} SOL`)
-        .concat(`\n\nTotal MEV: ${mevBalance.toFixed(4)} SOL`)
-        .concat(`\nAvg MEV/Slot: ${summary.averageMEV.toFixed(4)} SOL`)
-        .concat(`\nEstimated Total MEV: ${summary.estimatedTotalMEV.toFixed(4)} SOL`);
-
-      bot.sendMessage(chatId, message).then((sentMessage) => {
-        const messageId = sentMessage.message_id;
-        setTimeout(() => {
-          if (!keepMessages) {
-            bot.deleteMessage(chatId, messageId);
-          }
-        }, autoDeleteTimer);
-      });
-    } catch (e) {
-      console.log(e);
-      bot.sendMessage(chatId, "Error: the action couldn't be processed!").then((sentMessage) => {
-        const messageId = sentMessage.message_id;
-        setTimeout(() => {
-          if (!keepMessages) {
-            bot.deleteMessage(chatId, messageId);
-          }
-        }, autoDeleteTimer);
-      });
-    }
-  }
-
-  if (command === 'epochInfos') {
-    try {
-      const connection = new Connection(process.env.RPC_URL);
-      const leaderSchedule = await connection.getLeaderSchedule();
-      const epochInfo = await connection.getEpochInfo();
-      const actualSlot = epochInfo.slotIndex;
-      const leaderSlots = leaderSchedule[process.env.IDENTITY_ADDRESS] || [];
-      const remainingSlots = epochInfo.slotsInEpoch - epochInfo.slotIndex;
-      const { current } = await connection.getVoteAccounts();
-      const slotTimeAvgSeconds = await getSlotTimeAvgSeconds(connection);
-      const validator = current.find((v) => v.votePubkey === process.env.VOTE_ADDRESS);
-
-      bot
-        .sendMessage(
-          chatId,
-          `Epoch: ${epochInfo.epoch}\nLeader Slots: ${leaderSlots?.length || 0}\nRemaining Slots: ${
-            leaderSlots.filter((num) => num > actualSlot).length
-          }\nNext Slot in: ${nextSlotText(
-            leaderSlots,
-            actualSlot,
-            slotTimeAvgSeconds
-          )}\nRemaining Time: ${formatSeconds(
-            Math.floor(remainingSlots * slotTimeAvgSeconds)
-          )}\n\nActive Stake: ${new Intl.NumberFormat('en-US', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-          }).format(Number((validator?.activatedStake || 0) / LAMPORTS_PER_SOL))} SOL\n`
-        )
-        .then((sentMessage) => {
-          const messageId = sentMessage.message_id;
-          setTimeout(() => {
-            if (!keepMessages) {
-              bot.deleteMessage(chatId, messageId);
-            }
-          }, autoDeleteTimer);
-        });
-    } catch (e) {
-      console.log(e);
-      bot.sendMessage(chatId, "Error: the action couldn't be processed!").then((sentMessage) => {
-        const messageId = sentMessage.message_id;
-        setTimeout(() => {
-          if (!keepMessages) {
-            bot.deleteMessage(chatId, messageId);
-          }
-        }, autoDeleteTimer);
-      });
-    }
-  }
-
-  if (command === 'ranking') {
-    try {
-      const response = await fetch(
-        `https://api.stakewiz.com/validator/${process.env.VOTE_ADDRESS}`
-      );
-      if (!response.ok) {
-        throw new Error('Failed to fetch data');
-      }
-      const data = await response.json();
-      bot
-        .sendMessage(
-          chatId,
-          `Rank: ${data.rank}\nWiz Score: ${data.wiz_score}%\nVote Success: ${
-            data.vote_success
-          }%\nSkip rate: ${data.skip_rate.toFixed(2)}%\n`
-        )
-        .then((sentMessage) => {
-          const messageId = sentMessage.message_id;
-          setTimeout(() => {
-            if (!keepMessages) {
-              bot.deleteMessage(chatId, messageId);
-            }
-          }, autoDeleteTimer);
-        });
-    } catch (e) {
-      console.log(e);
-      bot.sendMessage(chatId, "Error: the action couldn't be processed!").then((sentMessage) => {
-        const messageId = sentMessage.message_id;
-        setTimeout(() => {
-          if (!keepMessages) {
-            bot.deleteMessage(chatId, messageId);
-          }
-        }, autoDeleteTimer);
-      });
-    }
-  }
-
-  if (command === 'stakeChanges') {
-    try {
-      const connection = new Connection(process.env.RPC_URL);
-      const epochInfo = await connection.getEpochInfo();
-
-      const stakedAccounts = await connection.getParsedProgramAccounts(
-        new PublicKey('Stake11111111111111111111111111111111111111'),
-        {
-          filters: [
-            {
-              memcmp: {
-                offset: 124,
-                bytes: process.env.VOTE_ADDRESS,
-              },
-            },
-          ],
-        }
-      );
-
-      const activatingAccounts = stakedAccounts.filter(
-        (stakedAccount) =>
-          Number(stakedAccount.account.data.parsed.info.stake.delegation.activationEpoch) >=
-            epochInfo.epoch &&
-          Number(stakedAccount.account.data.parsed.info.stake.delegation.deactivationEpoch) ===
-            Number('18446744073709551615')
-      );
-
-      const deactivatingAccounts = stakedAccounts.filter(
-        (stakedAccount) =>
-          Number(stakedAccount.account.data.parsed.info.stake.delegation.activationEpoch) <
-            epochInfo.epoch &&
-          Number(stakedAccount.account.data.parsed.info.stake.delegation.deactivationEpoch) ===
-            epochInfo.epoch
-      );
-
-      let activating = activatingAccounts
-        .map((obj) => {
-          return {
-            amount: obj.account.data.parsed.info.stake.delegation.stake / LAMPORTS_PER_SOL,
-            formatted:
-              new Intl.NumberFormat('en-US', {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              }).format(obj.account.data.parsed.info.stake.delegation.stake / LAMPORTS_PER_SOL) +
-              ' SOL',
-          };
-        })
-        .filter((item) => item.amount > 0.01);
-      activating.sort((a, b) => b.amount - a.amount);
-      let totalActivating = activating.reduce((acc, cur) => acc + cur.amount, 0);
-
-      let deactivating = deactivatingAccounts
-        .map((obj) => {
-          return {
-            amount: obj.account.data.parsed.info.stake.delegation.stake / LAMPORTS_PER_SOL,
-            formatted:
-              new Intl.NumberFormat('en-US', {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              }).format(obj.account.data.parsed.info.stake.delegation.stake / LAMPORTS_PER_SOL) +
-              ' SOL',
-          };
-        })
-        .filter((item) => item.amount > 0.01);
-      deactivating.sort((a, b) => b.amount - a.amount);
-      let totalDeactivating = deactivating.reduce((acc, cur) => acc + cur.amount, 0);
-
-      let message = '';
-      if (activating.length > 0) {
-        const formattedActivating =
-          activating.length > 50
-            ? ''
-            : 'Activating:\n' + activating.map((entry) => `- ${entry.formatted}`).join('\n');
-        message +=
-          formattedActivating +
-          '\nTotal Activating: ' +
-          new Intl.NumberFormat('en-US', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-          }).format(totalActivating) +
-          ' SOL\n\n';
-      }
-      if (deactivating.length > 0) {
-        const formattedDeactivating =
-          deactivating.length > 50
-            ? ''
-            : 'Deactivating:\n' + deactivating.map((entry) => `- ${entry.formatted}`).join('\n');
-        message +=
-          formattedDeactivating +
-          '\nTotal Deactivating: ' +
-          new Intl.NumberFormat('en-US', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-          }).format(totalDeactivating) +
-          ' SOL\n\n';
-      }
-
-      message +=
-        'Net Changes: ' +
-        new Intl.NumberFormat('en-US', {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2,
-        }).format(totalActivating - totalDeactivating) +
-        ' SOL';
-
-      if (message.trim() !== '') {
-        bot.sendMessage(chatId, message).then((sentMessage) => {
-          const messageId = sentMessage.message_id;
-          setTimeout(() => {
-            if (!keepMessages) {
-              bot.deleteMessage(chatId, messageId);
-            }
-          }, autoDeleteTimer);
-        });
-      } else {
-        bot.sendMessage(chatId, 'No stake data available.').then((sentMessage) => {
-          const messageId = sentMessage.message_id;
-          setTimeout(() => {
-            if (!keepMessages) {
-              bot.deleteMessage(chatId, messageId);
-            }
-          }, autoDeleteTimer);
-        });
-      }
-    } catch (e) {
-      console.log(e);
-      bot.sendMessage(chatId, "Error: the action couldn't be processed!").then((sentMessage) => {
-        const messageId = sentMessage.message_id;
-        setTimeout(() => {
-          if (!keepMessages) {
-            bot.deleteMessage(chatId, messageId);
-          }
-        }, autoDeleteTimer);
-      });
-    }
-  }
-});
-
-// Average slot time over the last ~10 minutes, from the RPC's performance samples
-async function getSlotTimeAvgSeconds(connection) {
-  try {
-    const samples = await connection.getRecentPerformanceSamples(10);
-    const slots = samples.reduce((acc, s) => acc + s.numSlots, 0);
-    const seconds = samples.reduce((acc, s) => acc + s.samplePeriodSecs, 0);
-    return slots > 0 ? seconds / slots : fallbackSlotTimeSeconds;
-  } catch (e) {
-    console.log(e);
-    return fallbackSlotTimeSeconds;
-  }
+  return bot;
 }
+
+if (require.main === module) {
+  start();
+}
+
+module.exports = { start, COMMANDS };

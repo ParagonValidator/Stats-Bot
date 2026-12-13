@@ -36,6 +36,10 @@ The telegram token can be generated using [BotFather](https://core.telegram.org/
 
 `ALLOWED_CHAT_IDS` is a comma-separated list of the chat IDs allowed to use the bot (`*` allows every chat). When it is empty the bot answers no chat: send `/start` and the bot replies with the chat ID to add.
 
+`STAKE_LABELS` (optional) names the stake authorities you know, shown in the stake view: `address=Name,address2=Other name`. An address matches a stake account's staker or withdrawer. The major stake pools (JitoSOL, Marinade, JupSOL, BNSOL, dzSOL and others, each derived from its pool account) and a few documented stakers (Solana Foundation, Marinade Native) are named without it.
+
+`KEEP_MESSAGES=true` keeps old dashboards in the chat (without their buttons) and turns off the reset to the menu after 5 minutes.
+
 ## Running the Bot
 
 Once you have installed the dependencies and configured the environment variables, you can start the bot by running:
@@ -48,7 +52,19 @@ The bot will now be up and running, performing its designated tasks.
 
 ## Usage
 
-Once this script is running you can add your bot to your Telegram chat then calling `/start` will make it print its commands.
+Once this script is running, add the bot to your Telegram chat and send `/start`. The bot posts a dashboard: one message whose buttons switch it between views in place.
+
+| Command | View |
+| --- | --- |
+| `/start` | Menu: epoch progress, voting status, next leader slot |
+| `/epoch` | Epoch progress and end time, skip rate and voting efficiency (vx.tools) against the cluster |
+| `/rewards` | Income this epoch and projected: block rewards, MEV and inflation shares, minus the VAT; best and skipped slots |
+| `/health` | Voting or delinquent, vote lag, inflation, block revenue and MEV commissions, version, vote account funds against the VAT |
+| `/stake` | Stake activating and deactivating next epoch, by source |
+| `/balances` | Identity, vote account (epochs of VAT it covers) and block revenue collector balances |
+| `/rank` | Stakewiz ranking |
+
+Each command posts a new dashboard at the bottom of the chat and removes the previous one. In a group everyone shares the same dashboard; its footer shows who asked for the current view. After 5 minutes without a tap it goes back to the menu.
 
 ## Contributing
 
