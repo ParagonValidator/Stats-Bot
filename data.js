@@ -466,6 +466,8 @@ function createDataSource({
       skippedConsistent,
       mev,
       mevShare: tip?.commissionBps != null ? (tip.commissionBps / 10_000) * JITO_NET_SHARE : null,
+      mevCommissionBps: tip?.commissionBps ?? null,
+      leaderTotal: slots.length,
       inflationGross,
       inflationCommission: state ? state.inflationCommissionBps / 10_000 : null,
       // Too early in the epoch to extrapolate below 10%
@@ -475,27 +477,49 @@ function createDataSource({
     };
   }
 
+  // Stakewiz's view of the validator, shared by Health and Ranking
+  const stakewiz = cached(
+    async () => {
+      const response = await fetchImpl(`https://api.stakewiz.com/validator/${votePubkey}`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        throw new Error(`Stakewiz answered ${response.status}`);
+      }
+      return response.json();
+    },
+    60_000,
+    now
+  );
+
   async function health() {
-    const [votes, seconds] = await Promise.all([voteAccounts(), slotSeconds()]);
+    // Fresh vote accounts and tip together: "slots behind tip" as on the dashboard
+    const [votes, tip, seconds, epochInfo] = await Promise.all([
+      connection.getVoteAccounts('confirmed'),
+      connection.getSlot('confirmed'),
+      slotSeconds(),
+      connection.getEpochInfo(),
+    ]);
     const lag = computeLag(votes, votePubkey);
     if (!lag) {
       throw new Error('Vote account not found in getVoteAccounts');
     }
-    const epochNumber = (await connection.getEpochInfo()).epoch;
     const settled = await Promise.allSettled([
       clusterNodes(),
       voteState(),
-      tipDistribution(epochNumber),
+      tipDistribution(epochInfo.epoch),
+      stakewiz(),
     ]);
     const value = (i) => (settled[i].status === 'fulfilled' ? settled[i].value : null);
     settled
       .filter((s) => s.status === 'rejected')
       .forEach((s) => console.log(`Health: ${s.reason?.message}`));
     const state = value(1);
+    const sw = value(3);
     const vat = vatSol(seconds);
     return {
       delinquent: lag.delinquent,
-      voteLag: lag.voteLag,
+      slotsBehindTip: Math.max(0, tip - lag.account.lastVote),
       inflationCommissionBps:
         state?.inflationCommissionBps ?? lag.account.inflationRewardsCommissionBps ?? null,
       blockRevenueCommissionBps: state?.blockRevenueCommissionBps ?? null,
@@ -504,17 +528,32 @@ function createDataSource({
       voteFunds: state ? state.withdrawable : null,
       vat,
       vatEpochs: state ? vatEpochsCovered(state.withdrawable, vat) : null,
+      stakewiz: sw
+        ? {
+            version: sw.version ?? null,
+            versionValid: typeof sw.version_valid === 'boolean' ? sw.version_valid : null,
+            uptime: sw.uptime ?? null,
+            wizScore: sw.wiz_score ?? null,
+          }
+        : null,
     };
   }
 
   async function stake() {
-    const epochInfo = await connection.getEpochInfo();
-    const accounts = await connection.getParsedProgramAccounts(STAKE_PROGRAM, {
-      filters: [{ memcmp: { offset: 124, bytes: votePubkey } }],
-    });
-    return groupStakeChanges(accounts, epochInfo.epoch, (staker, withdrawer) =>
-      resolveStakeSource(staker, withdrawer, stakeLabels)
-    );
+    const [epochInfo, accounts, votes] = await Promise.all([
+      connection.getEpochInfo(),
+      connection.getParsedProgramAccounts(STAKE_PROGRAM, {
+        filters: [{ memcmp: { offset: 124, bytes: votePubkey } }],
+      }),
+      voteAccounts().catch(() => null),
+    ]);
+    const lag = votes ? computeLag(votes, votePubkey) : null;
+    return {
+      ...groupStakeChanges(accounts, epochInfo.epoch, (staker, withdrawer) =>
+        resolveStakeSource(staker, withdrawer, stakeLabels)
+      ),
+      activatedStake: lag ? lag.activatedStake : null,
+    };
   }
 
   async function balances() {
@@ -535,13 +574,7 @@ function createDataSource({
   }
 
   async function rank() {
-    const response = await fetchImpl(`https://api.stakewiz.com/validator/${votePubkey}`, {
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!response.ok) {
-      throw new Error(`Stakewiz answered ${response.status}`);
-    }
-    const data = await response.json();
+    const data = await stakewiz();
     return {
       rank: data.rank,
       wizScore: data.wiz_score,

@@ -6,6 +6,8 @@ const {
   bar,
   shortAddress,
   utcDateTime,
+  fmtDuration,
+  healthChecks,
   renderView,
   renderLoading,
   renderError,
@@ -61,67 +63,185 @@ const epochData = {
   activeStake: 270_780.98,
 };
 
-test('helpers: escaping, bar, short address, UTC date', () => {
+// Every aligned row fits a phone: 30 characters
+function assertRowsFit(html) {
+  for (const line of preLines(html)) {
+    assert.ok(line.length <= 30, `row too wide for a phone: "${line}"`);
+  }
+}
+
+test('helpers: escaping, bar, short address, UTC date, durations', () => {
   assert.strictEqual(escapeHtml('a<b>&c'), 'a&lt;b&gt;&amp;c');
   assert.strictEqual(visibleLength('<b>a&amp;b</b>'), 3);
   assert.strictEqual(bar(0.52), '▰▰▰▰▰▱▱▱▱▱');
   assert.strictEqual(bar(1.4), '▰'.repeat(10));
   assert.strictEqual(shortAddress('FiRep26iRQbMaKbqhhs5CqXqy7YrHn462LbnQhXzB2ps'), 'FiRe…B2ps');
-  assert.strictEqual(utcDateTime(new Date('2026-12-14T02:43:00Z')), '14 Dec 02:43 UTC');
+  // As on stats.paragon.gdn
+  assert.strictEqual(utcDateTime(new Date('2026-12-14T02:43:00Z')), 'Mon, 14 Dec, 02:43 UTC');
+  assert.deepStrictEqual([45, 457, 3599, 42_480, 100_000].map(fmtDuration), [
+    '45 s',
+    '8 min',
+    '60 min',
+    '11.8 h',
+    '1.2 d',
+  ]);
 });
 
-test('menu: status lines, escaped name, and a menu without status when the RPC failed', () => {
+test('menu: name, one status dot, epoch, no emoji on the buttons', () => {
   const menu = renderView(
     'menu',
-    { epoch: 1113, progress: 0.52, delinquent: false, nextSlotSeconds: 457 },
+    { epoch: 1113, progress: 0.523, delinquent: false, nextSlotSeconds: 457 },
     meta
   );
   assertValidTelegramHtml(menu.text);
-  assert.match(menu.text, /<b>Paragon &amp; Co<\/b>/);
-  assert.match(menu.text, /Epoch 1113 ▰▰▰▰▰▱▱▱▱▱ 52%/);
-  assert.match(menu.text, /🟢 Voting · next leader slot in ~7m 37s/);
-  assert.match(menu.text, /Status at 14:02:11 UTC/);
-  assert.strictEqual(menu.reply_markup.inline_keyboard.flat().length, 6);
-
+  assert.strictEqual(
+    menu.text,
+    '<b>Paragon &amp; Co</b> · Solana validator\n' +
+      '🟢 Voting · next leader slot in ~8 min\n' +
+      'Epoch 1113 ▰▰▰▰▰▱▱▱▱▱ 52.3%\n' +
+      '<i>Updated 14:02:11 UTC</i>'
+  );
+  assert.deepStrictEqual(
+    menu.reply_markup.inline_keyboard.map((row) => row.map((b) => b.text)),
+    [
+      ['Epoch', 'Rewards'],
+      ['Health', 'Stake'],
+      ['Balances', 'Ranking'],
+    ]
+  );
   const delinquent = renderView('menu', { epoch: 1, progress: 0, delinquent: true }, meta);
   assert.match(delinquent.text, /🔴 Delinquent/);
-
   const noStatus = renderView('menu', null, meta);
-  assert.strictEqual(noStatus.text, '<b>Paragon &amp; Co</b>');
+  assert.strictEqual(noStatus.text, '<b>Paragon &amp; Co</b> · Solana validator');
 });
 
-test('views carry a footer with the escaped requester, and Refresh/Menu buttons', () => {
+test('epoch: progress, end time, rows, voting against the cluster average', () => {
   const epoch = renderView('epoch', epochData, meta);
   assertValidTelegramHtml(epoch.text);
+  assertRowsFit(epoch.text);
+  assert.match(epoch.text, /^<b>Epoch 1113 progress<\/b>\n▰▰▰▰▰▱▱▱▱▱ 50\.0%\n/);
+  assert.match(epoch.text, /Ends Mon, 14 Dec, 02:43 UTC · in ~12\.2 h/);
+  assert.deepStrictEqual(preLines(epoch.text), [
+    'Leader slots         120 / 284',
+    'Next leader slot     in ~8 min',
+    'Skip rate                0.83%',
+    '  cluster                0.08%',
+    'Voting vs cluster       100.1%',
+    'Activated stake    270,781 SOL',
+  ]);
   assert.match(epoch.text, /<i>Epoch · Bob &lt;script&gt; · 14:02:11 UTC<\/i>$/);
   assert.deepStrictEqual(
-    epoch.reply_markup.inline_keyboard[0].map((b) => b.callback_data),
-    ['v:epoch', 'v:menu']
+    epoch.reply_markup.inline_keyboard[0].map((b) => [b.text, b.callback_data]),
+    [
+      ['↻ Refresh', 'v:epoch'],
+      ['‹ Menu', 'v:menu'],
+    ]
   );
-  assert.match(epoch.text, /Skip rate +0\.83%/);
-  assert.match(epoch.text, /cluster +0\.08%/);
-  assert.match(epoch.text, /Voting +99\.91%<\/code>\n<code> {2}cluster +99\.81%/);
-  assert.strictEqual(preLines(epoch.text).length, 9);
-  for (const line of preLines(epoch.text)) {
-    assert.ok(line.length <= 30, `row too wide for a phone: "${line}"`);
-  }
 });
 
-test('epoch: missing voting and production show n/a', () => {
+test('epoch: missing voting and production show a dash', () => {
   const text = renderView(
     'epoch',
     {
       ...epochData,
-      voting: { mine: null, cluster: null },
+      voting: { mine: 0.99, cluster: null },
       production: { mine: null, cluster: null },
       nextSlotSeconds: null,
     },
     meta
   ).text;
-  assert.match(text, /Skip rate +n\/a/);
-  assert.match(text, /Voting +n\/a/);
-  assert.match(text, /Next slot +none left/);
-  assert.doesNotMatch(text, /Credits/);
+  assert.match(text, /Skip rate +—/);
+  assert.match(text, /Voting vs cluster +—/);
+  assert.match(text, /Next leader slot +none left/);
+  assert.doesNotMatch(text, /n\/a|undefined|NaN/);
+  assert.doesNotMatch(renderView('epoch', { ...epochData, voting: undefined }, meta).text, /NaN/);
+});
+
+const rewardsData = (overrides = {}) => ({
+  epoch: 9,
+  summary: summarizeRewards(
+    [
+      { slot: 5, status: 'produced', rewards: 0.2 },
+      { slot: 6, status: 'produced', rewards: 0.3 },
+    ],
+    { totalLeaderSlots: 4, mevBalance: 2 }
+  ),
+  production: { leaderSlots: 2, blocksProduced: 2 },
+  skippedConsistent: true,
+  mev: 2,
+  mevShare: 0.08 * 0.97,
+  mevCommissionBps: 800,
+  inflationGross: 20,
+  inflationCommission: 0.05,
+  inflationProjectedGross: 40,
+  vat: 0.8,
+  leaderTotal: 4,
+  ...overrides,
+});
+
+test('rewards: projected net first, then so far and projected side by side', () => {
+  const text = renderView('rewards', rewardsData(), meta).text;
+  assertValidTelegramHtml(text);
+  // So far: 0.5 + 2 × 0.0776 + 20 × 5% − 0.8 = 0.8552; projected: 1 + 0.3104 + 2 − 0.8 = 2.5104
+  assert.match(
+    text,
+    /^<b>Epoch 9 so far<\/b>\nProjected epoch net <b>2\.51 SOL<\/b>\n0\.86 SOL earned so far · after 0\.80 SOL VAT\n/
+  );
+  assert.deepStrictEqual(preLines(text), [
+    'SOL             So far   Proj.',
+    'Block rewards    0.500   1.000',
+    'MEV commission   0.155   0.310',
+    'Inflation comm   1.000   2.000',
+    'VAT             −0.800  −0.800',
+    'Validator net    0.855   2.510',
+    'Leader slots counted     2 / 4',
+    'Skipped                      0',
+  ]);
+  assert.match(
+    text,
+    /MEV: 8% of 2\.000 SOL tips, after Jito’s 3%\. Inflation: 5% of 20\.000 SOL\./
+  );
+  assert.doesNotMatch(text, /BAM/);
+});
+
+test('rewards: amounts of 100 SOL and more still fit the row', () => {
+  const summary = summarizeRewards([{ slot: 5, status: 'produced', rewards: 123.4567 }], {
+    totalLeaderSlots: 2,
+    mevBalance: 2,
+  });
+  const text = renderView('rewards', rewardsData({ summary, inflationGross: 1054 }), meta).text;
+  assertRowsFit(text);
+  assert.ok(preLines(text).every((line) => line.length === 30));
+});
+
+test('rewards: unknown parts show a dash, and a negative net the minus sign', () => {
+  const missing = renderView(
+    'rewards',
+    rewardsData({
+      mev: null,
+      mevShare: null,
+      mevCommissionBps: null,
+      inflationProjectedGross: null,
+    }),
+    meta
+  ).text;
+  assertValidTelegramHtml(missing);
+  assert.match(missing, /MEV commission +— +—/);
+  assert.match(missing, /Projected epoch net <b>—<\/b>/);
+  assert.doesNotMatch(missing, /undefined|NaN|n\/a/);
+
+  const early = renderView(
+    'rewards',
+    rewardsData({
+      summary: summarizeRewards([], { totalLeaderSlots: 4, mevBalance: 0 }),
+      mev: 0,
+      inflationGross: 1,
+    }),
+    meta
+  ).text;
+  assert.match(early, /−0\.75 SOL earned so far/);
+  assert.match(early, /Validator net +−0\.750/);
+  assert.doesNotMatch(early, /-0\.75/);
 });
 
 test('rewards: lists shrink until the message fits, with few links', () => {
@@ -144,137 +264,81 @@ test('rewards: lists shrink until the message fits, with few links', () => {
   assert.match(text, /Skipped slots \(300\)/);
   assert.match(text, /…and \d+ more/);
   assert.match(text, /fewer skipped slots/);
+  assert.match(text, /Leader slots counted +900 \/ 1,?000/);
 });
 
-test('rewards: no MEV account yet shows n/a', () => {
-  const summary = summarizeRewards([{ slot: 5, status: 'produced', rewards: 0.1 }], {
-    totalLeaderSlots: 2,
-    mevBalance: 0,
-  });
-  const text = renderView(
-    'rewards',
-    {
-      epoch: 9,
-      summary,
-      production: { leaderSlots: 1, blocksProduced: 1 },
-      skippedConsistent: true,
-      mev: null,
-    },
-    meta
-  ).text;
-  assertValidTelegramHtml(text);
-  assert.match(text, /MEV share +n\/a/);
-  assert.match(text, /Net +n\/a/);
-  assert.match(text, /Produced +1 \/ 1/);
-  assert.doesNotMatch(text, /undefined|NaN/);
+const healthData = (overrides = {}) => ({
+  delinquent: false,
+  slotsBehindTip: 7,
+  inflationCommissionBps: 500,
+  blockRevenueCommissionBps: 10_000,
+  mevCommissionBps: 800,
+  version: '26.11.2',
+  voteFunds: 11.4165,
+  vat: 0.8,
+  vatEpochs: 14,
+  stakewiz: { version: '26.11.2', versionValid: true, uptime: 99.98, wizScore: 83.3 },
+  ...overrides,
 });
-test('rewards: income so far and projected, the VAT taken off', () => {
-  const summary = summarizeRewards(
-    [
-      { slot: 5, status: 'produced', rewards: 0.2 },
-      { slot: 6, status: 'produced', rewards: 0.3 },
-    ],
-    { totalLeaderSlots: 4, mevBalance: 2 }
+
+test('health: all checks passing, folded into a tap-to-open list', () => {
+  const text = renderView('health', healthData(), meta).text;
+  assertValidTelegramHtml(text);
+  assertRowsFit(text);
+  assert.match(
+    text,
+    /🟢 All 5 checks passing\n<blockquote expandable>✓ Voting · 7 slots behind tip\n✓ Vote account covers 14 VATs\n✓ Version 26\.11\.2\n✓ Uptime 99\.98% \(30 days\) · limit 99\.5%\n✓ Wiz score 83\.3 · limit 80<\/blockquote>/
   );
-  const text = renderView(
-    'rewards',
-    {
-      epoch: 9,
-      summary,
-      production: { leaderSlots: 2, blocksProduced: 2 },
-      skippedConsistent: true,
-      mev: 2,
-      mevShare: 0.08 * 0.97,
-      inflationGross: 20,
-      inflationCommission: 0.05,
-      inflationProjectedGross: 40,
-      vat: 0.8,
-    },
-    meta
-  ).text;
-  assertValidTelegramHtml(text);
-  // So far: 0.5 + 2 × 0.0776 + 20 × 5% - 0.8 = 0.8552
-  assert.match(text, /Accrued so far<\/b>\n<code>Block rewards +0\.5000 SOL<\/code>/);
-  assert.match(text, /MEV share +0\.1552 SOL/);
-  assert.match(text, /Inflation share +1\.0000 SOL/);
-  assert.match(text, /VAT +−0\.8000 SOL/);
-  assert.match(text, /Net +0\.8552 SOL/);
-  // Projected: 1 + 4 × 0.0776 + 40 × 5% - 0.8 = 2.5104
-  assert.match(text, /Projected at epoch end<\/b>\n<code>Block rewards +1\.00 SOL<\/code>/);
-  assert.match(text, /Net +2\.51 SOL/);
-  assert.match(text, /MEV: 7\.76% of 2\.0000 SOL tips\. Inflation: 5% of 20\.0000 SOL/);
-  assert.match(text, /Jito BAM boost not included/);
-  for (const line of preLines(text)) {
-    assert.ok(line.length <= 30, `row too wide for a phone: "${line}"`);
-  }
+  assert.deepStrictEqual(preLines(text), [
+    'Inflation commission        5%',
+    'Block revenue commission  100%',
+    'MEV commission              8%',
+  ]);
+  assert.match(text, /VAT: 0\.80 SOL per epoch, from the vote account\./);
 });
 
-test('health: values and n/a for what could not be read', () => {
+test('health: failing checks first and spelled out, with the dashboard thresholds', () => {
+  const low = renderView('health', healthData({ voteFunds: 1.2, vatEpochs: 1 }), meta).text;
+  assertValidTelegramHtml(low);
+  assert.match(
+    low,
+    /🟠 1 check needs attention\n! Vote account covers 1 VAT · top up before the epoch ends\n<blockquote expandable><b>All 4 others passing<\/b>\n✓ Voting/
+  );
+  const bad = renderView(
+    'health',
+    healthData({
+      delinquent: true,
+      vatEpochs: 0,
+      stakewiz: { versionValid: false, uptime: 98, wizScore: 70 },
+    }),
+    meta
+  ).text;
+  assertValidTelegramHtml(bad);
+  assert.match(
+    bad,
+    /🔴 5 checks need attention\n✕ Delinquent · 7 slots behind tip\n✕ Vote account can't pay the next VAT/
+  );
+  assert.match(bad, /! Version 26\.11\.2 · Stakewiz doesn't accept it/);
+  assert.match(bad, /! Uptime 98% \(30 days\) · limit 99\.5%/);
+  assert.match(bad, /! Wiz score 70\.0 · limit 80/);
+  assert.doesNotMatch(bad, /blockquote/);
+  // More than 128 slots behind the tip warns, as on the dashboard
+  assert.strictEqual(healthChecks(healthData({ slotsBehindTip: 129 }))[0].level, 'warning');
+  assert.strictEqual(healthChecks(healthData({ slotsBehindTip: 128 }))[0].level, 'good');
+});
+
+test('health: without Stakewiz, the on-chain checks only, and it says so', () => {
   const text = renderView(
     'health',
-    {
-      delinquent: false,
-      voteLag: 7,
-      inflationCommissionBps: 500,
-      blockRevenueCommissionBps: 10_000,
-      mevCommissionBps: 800,
-      version: null,
-      voteFunds: 11.4165,
-      vat: 0.8,
-      vatEpochs: 14,
-    },
+    healthData({ stakewiz: null, voteFunds: null, vatEpochs: null, mevCommissionBps: null }),
     meta
   ).text;
   assertValidTelegramHtml(text);
-  // 7 behind is how a third of the cluster reads while voting normally
-  assert.match(text, /Last vote +up to date/);
-  assert.match(text, /Inflation comm\. +5%/);
-  assert.match(text, /Block rev\. comm\. +100%/);
-  assert.match(text, /MEV commission +8%/);
-  assert.match(text, /Version +n\/a/);
-  assert.match(text, /VAT funds +11\.4165 SOL<\/code>\n<code> {2}covers +14 epochs/);
-  assert.match(text, /VAT: 0\.8 SOL burned from the vote account each epoch/);
-  assert.doesNotMatch(text, /Top up|Root|fee/i);
-  for (const line of preLines(text)) {
-    assert.ok(line.length <= 30, `row too wide for a phone: "${line}"`);
-  }
+  assert.match(text, /🟢 All 1 check passing/);
+  assert.match(text, /MEV commission +—/);
+  assert.match(text, /Stakewiz checks unavailable\./);
 });
-test('health: a real vote gap shows its size', () => {
-  const text = renderView('health', { delinquent: false, voteLag: 40, vat: 0.8 }, meta).text;
-  assert.match(text, /Last vote +40 slots behind/);
-});
-test('rewards: a negative net (early in the epoch, VAT paid) uses the minus sign', () => {
-  const summary = summarizeRewards([], { totalLeaderSlots: 4, mevBalance: 0 });
-  const text = renderView(
-    'rewards',
-    {
-      epoch: 9,
-      summary,
-      production: { leaderSlots: 0, blocksProduced: 0 },
-      skippedConsistent: true,
-      mev: 0,
-      mevShare: 0.0776,
-      inflationGross: 1,
-      inflationCommission: 0.05,
-      inflationProjectedGross: null,
-      vat: 0.8,
-    },
-    meta
-  ).text;
-  assert.match(text, /Net +−0\.7500 SOL/);
-  assert.doesNotMatch(text, /-0\.75/);
-});
-test('health: warns when the vote account cannot pay the next VATs', () => {
-  const base = { delinquent: false, voteLag: 0, vat: 0.8 };
-  const low = renderView('health', { ...base, voteFunds: 1.2, vatEpochs: 1 }, meta).text;
-  assert.match(low, /⚠️ Top up the vote account/);
-  const empty = renderView('health', { ...base, voteFunds: 0.3, vatEpochs: 0 }, meta).text;
-  assert.match(empty, /🔴 Top up the vote account/);
-  assert.match(empty, /covers +0 epochs/);
-  const unknown = renderView('health', { ...base, voteFunds: null, vatEpochs: null }, meta).text;
-  assert.doesNotMatch(unknown, /Top up/);
-  assert.match(unknown, /VAT funds +n\/a/);
-});
+
 test('stake: groups with labels, linked addresses, "others" and a legend', () => {
   const group = (amount, extra) => ({ amount, ...extra });
   const text = renderView(
@@ -282,7 +346,7 @@ test('stake: groups with labels, linked addresses, "others" and a legend', () =>
     {
       epoch: 1113,
       activating: {
-        total: 25_104,
+        total: 25_404,
         groups: [
           group(20_000, { label: 'Found<ation>', source: 'label' }),
           group(4_500, { label: 'JitoSOL', source: 'pool' }),
@@ -295,76 +359,106 @@ test('stake: groups with labels, linked addresses, "others" and a legend', () =>
           ),
         ],
       },
-      deactivating: { total: 0, groups: [] },
+      deactivating: { total: 1_200, groups: [group(1_200, { label: 'JitoSOL', source: 'pool' })] },
       delegators: 72,
       accounts: 85,
+      activatedStake: 270_780.98,
     },
     meta
   ).text;
   assertValidTelegramHtml(text);
-  assert.match(text, /Stake changes → epoch 1114/);
+  assertRowsFit(text);
+  assert.match(
+    text,
+    /^<b>Stake change at epoch 1114<\/b>\n\+25,404 activating · −1,200 deactivating\n/
+  );
   assert.match(text, /• Found&lt;ation&gt; ✎ {2}\+20,000/);
   assert.match(text, /• JitoSOL ✓ {2}\+4,500/);
   assert.match(text, /• Solana Foundation {2}\+300/);
   assert.match(text, /3 others {2}\+312/);
+  assert.match(text, /<b>Deactivating<\/b>\n• JitoSOL ✓ {2}−1,200/);
+  assert.deepStrictEqual(preLines(text), [
+    'Activated stake    270,781 SOL',
+    'Delegators                  72',
+    'Stake accounts              85',
+  ]);
   assert.match(text, /✓ stake pool, proven on chain · ✎ from STAKE_LABELS/);
-  assert.doesNotMatch(text, /Deactivating/);
 });
 
 test('stake: nothing changing', () => {
   const empty = { total: 0, groups: [] };
   const text = renderView(
     'stake',
-    { epoch: 3, activating: empty, deactivating: empty, delegators: 1, accounts: 1 },
+    {
+      epoch: 3,
+      activating: empty,
+      deactivating: empty,
+      delegators: 1,
+      accounts: 1,
+      activatedStake: null,
+    },
     meta
   ).text;
   assertValidTelegramHtml(text);
-  assert.match(text, /No stake activating or deactivating/);
+  assert.match(text, /Stake change at epoch 4<\/b>\nNothing activating or deactivating\n/);
+  assert.doesNotMatch(text, /Activated stake/);
 });
 
-test('balances, ranking, loading and error views', () => {
-  const balances = renderView(
+test('balances: VATs covered first, then the three accounts', () => {
+  const text = renderView(
     'balances',
     {
       identityBalance: 0.8743,
       voteWithdrawable: 11.4165,
       vatEpochs: 14,
       collector: 'SysvarRent111111111111111111111111111111111',
-      collectorBalance: 3.25,
+      collectorBalance: 18.72,
     },
     meta
   ).text;
-  assertValidTelegramHtml(balances);
-  assert.match(balances, /covers +14 epochs of VAT/);
-  assert.match(balances, /Fee collector +3\.2500 SOL/);
-  assert.match(balances, /Sysv…1111<\/a>, receives the block rewards/);
-  const sameCollector = renderView(
+  assertValidTelegramHtml(text);
+  assert.match(text, /^<b>Balances<\/b>\nVote account covers <b>14 VATs<\/b>\n/);
+  assert.deepStrictEqual(preLines(text), [
+    'Vote account        11.417 SOL',
+    'Fee collector       18.720 SOL',
+    'Identity             0.874 SOL',
+  ]);
+  assert.match(
+    text,
+    /Fee collector <a [^>]+>Sysv…1111<\/a> receives block rewards\. Rent excluded\./
+  );
+  const broke = renderView(
     'balances',
-    { identityBalance: 1, voteWithdrawable: 2, vatEpochs: 2, collector: null },
+    { identityBalance: 1, voteWithdrawable: 0.5, vatEpochs: 0, collector: null },
     meta
   ).text;
-  assert.doesNotMatch(sameCollector, /collector/i);
+  assert.match(broke, /Vote account can't pay the next VAT/);
+  assert.doesNotMatch(broke, /collector/i);
+});
+
+test('ranking, loading and error views', () => {
   const rank = renderView(
     'rank',
-    { rank: 114, wizScore: 81.89, voteSuccess: 99.84, skipRate: 0 },
+    { rank: 102, wizScore: 83.3, voteSuccess: 99.85, skipRate: 0 },
     meta
   );
   assertValidTelegramHtml(rank.text);
-  assert.match(rank.text, /Rank +#114/);
-  assert.strictEqual(renderLoading('rewards').text, '⏳ Fetching rewards…');
-  const error = renderError('health', meta);
-  assertValidTelegramHtml(error.text);
-  assert.strictEqual(error.reply_markup.inline_keyboard[0][0].text, '🔁 Retry');
-});
-
-test('missing Stakewiz fields and an empty cluster average show n/a, not undefined or NaN', () => {
-  const rank = renderView(
+  assert.match(rank.text, /^<b>Ranking<\/b> \(Stakewiz\)\nRank <b>#102<\/b>\n/);
+  assert.deepStrictEqual(preLines(rank.text), [
+    'Wiz score      83.3 · limit 80',
+    'Vote success            99.85%',
+    'Skip rate                0.00%',
+  ]);
+  const missing = renderView(
     'rank',
     { rank: undefined, wizScore: null, voteSuccess: 99, skipRate: undefined },
     meta
   ).text;
-  assert.doesNotMatch(rank, /undefined|NaN/);
-  assert.match(rank, /Rank +n\/a/);
-  const epoch = renderView('epoch', { ...epochData, voting: undefined }, meta).text;
-  assert.doesNotMatch(epoch, /NaN/);
+  assert.doesNotMatch(missing, /undefined|NaN|n\/a/);
+  assert.match(missing, /Rank <b>—<\/b>/);
+  assert.strictEqual(renderLoading('rewards').text, 'Loading rewards…');
+  const error = renderError('health', meta);
+  assertValidTelegramHtml(error.text);
+  assert.doesNotMatch(error.text, /⚠️/);
+  assert.strictEqual(error.reply_markup.inline_keyboard[0][0].text, '↻ Retry');
 });

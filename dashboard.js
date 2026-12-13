@@ -19,7 +19,7 @@ const COMMAND_VIEWS = {
 const SEND_OPTIONS = { parse_mode: 'HTML', link_preview_options: { is_disabled: true } };
 // Shown if a renderer itself fails, so a dashboard never stays stuck
 const FALLBACK_MESSAGE = {
-  text: '⚠️ Something went wrong, try again.',
+  text: 'Something went wrong, try again.',
   reply_markup: { inline_keyboard: [[{ text: '⬅️ Menu', callback_data: 'v:menu' }]] },
 };
 
@@ -98,7 +98,7 @@ function createDashboard({
     return chat.messages.get(messageId);
   }
 
-  // Edits of one message run one after another, so a slow "Fetching…" edit can never land
+  // Edits of one message run one after another, so a slow "Loading…" edit can never land
   // after the result. A cosmetic edit is dropped on any error; the result edit waits out a rate
   // limit, and if Telegram rejects its HTML it is sent again as plain text. Resolves to true
   // when the message shows the text.
@@ -311,7 +311,7 @@ function createDashboard({
     }
     const sinceLast = m.lastLoad && m.lastLoad.view === view ? now() - m.lastLoad.at : Infinity;
     if (view !== 'menu' && sinceLast < cooldownMs) {
-      return `Just updated, try again in ${Math.ceil((cooldownMs - sinceLast) / 1000)}s.`;
+      return `Just updated, try again in ${Math.ceil((cooldownMs - sinceLast) / 1000)} s.`;
     }
     runLoad(chat, m, chatId, messageId, view, who, { showLoading: true }).catch((e) =>
       log(`Dashboard update failed: ${e?.message}`)

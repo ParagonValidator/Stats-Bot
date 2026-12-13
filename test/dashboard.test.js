@@ -184,7 +184,7 @@ test('refreshing the same view within the cooldown gets a toast and no edit', as
   const { bot, dashboard } = setup({ cooldownMs: 5_000 });
   await dashboard.command(1, 'epoch', 'A');
   const answer = dashboard.tap({ chatId: 1, messageId: 100, data: 'v:epoch', who: 'A' });
-  assert.match(answer, /^Just updated, try again in \ds\.$/);
+  assert.match(answer, /^Just updated, try again in \d s\.$/);
   await wait(10);
   assert.deepStrictEqual(bot.edits(100), ['epoch:data:A']);
   // Another view isn't held back by the cooldown
@@ -288,7 +288,7 @@ test('a renderer that throws never leaves the dashboard stuck busy', async () =>
     log: () => {},
   });
   await dashboard.command(1, 'stake', 'A');
-  assert.deepStrictEqual(bot.edits(100), ['⚠️ Something went wrong, try again.']);
+  assert.deepStrictEqual(bot.edits(100), ['Something went wrong, try again.']);
   assert.strictEqual(dashboard.tap({ chatId: 1, messageId: 100, data: 'v:epoch', who: 'A' }), '');
   await wait(10);
   assert.deepStrictEqual(bot.edits(100).slice(-1), ['epoch:data:A']);

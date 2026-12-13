@@ -419,3 +419,63 @@ test('epoch view: still loads when vx.tools fails or answers garbage', async () 
     assert.strictEqual(data.epoch, 1113);
   }
 });
+
+// The Health loader with stubbed RPC and Stakewiz
+function healthSource(stakewizAnswer) {
+  const vote = 'Vote111111111111111111111111111111111111111';
+  const connection = {
+    getVoteAccounts: async () => ({
+      current: [
+        voteAccount(vote, 270_000, [], { lastVote: 991, inflationRewardsCommissionBps: 500 }),
+      ],
+      delinquent: [],
+    }),
+    getSlot: async () => 1000,
+    getEpochInfo: async () => ({ epoch: 1113, slotIndex: 1, slotsInEpoch: 432_000 }),
+    getRecentPerformanceSamples: async () => [{ numSlots: 280, samplePeriodSecs: 60 }],
+    getClusterNodes: async () => [{ pubkey: 'ID', version: '26.11.2' }],
+    getParsedAccountInfo: async () => ({
+      value: {
+        lamports: 3_000_000_000,
+        data: {
+          space: 3762,
+          parsed: {
+            info: { inflationRewardsCommissionBps: 500, blockRevenueCommissionBps: 10_000 },
+          },
+        },
+      },
+    }),
+    getMinimumBalanceForRentExemption: async () => 27_074_400,
+    getAccountInfo: async () => null,
+  };
+  return createDataSource({
+    connection,
+    rpcUrl: 'http://rpc',
+    votePubkey: vote,
+    identity: 'ID',
+    fetchImpl: async () => stakewizAnswer(),
+  });
+}
+test('health loader: slots behind the tip, VATs covered and the Stakewiz checks', async () => {
+  const data = await healthSource(async () => ({
+    ok: true,
+    json: async () => ({ version: '26.11.2', version_valid: true, uptime: 99.98, wiz_score: 83.3 }),
+  })).health();
+  assert.strictEqual(data.slotsBehindTip, 9);
+  assert.strictEqual(data.delinquent, false);
+  // (3 SOL - 0.0270744 rent) / 0.8 VAT = 3.7 -> 3 epochs
+  assert.strictEqual(data.vatEpochs, 3);
+  assert.strictEqual(data.version, '26.11.2');
+  assert.deepStrictEqual(data.stakewiz, {
+    version: '26.11.2',
+    versionValid: true,
+    uptime: 99.98,
+    wizScore: 83.3,
+  });
+});
+test('health loader: Stakewiz down leaves the on-chain checks', async () => {
+  const data = await healthSource(async () => ({ ok: false, status: 502 })).health();
+  assert.strictEqual(data.stakewiz, null);
+  assert.strictEqual(data.vatEpochs, 3);
+  assert.strictEqual(data.inflationCommissionBps, 500);
+});
