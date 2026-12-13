@@ -17,24 +17,30 @@ const meta = { who: 'Bob <script>', date, name: 'Paragon & Co' };
 
 // Telegram rejects the whole message on an unbalanced or unsupported tag
 function assertValidTelegramHtml(html) {
-  const allowed = new Set(['b', 'i', 'a', 'pre', 'blockquote']);
+  // No <pre>: Telegram draws a copy button over its top-right corner, on top of the first value
+  const allowed = new Set(['b', 'i', 'a', 'code', 'blockquote']);
   const stack = [];
+  let entities = 0;
   for (const [, closing, tag] of html.matchAll(/<(\/?)([a-z]+)[^>]*>/g)) {
     assert.ok(allowed.has(tag), `unsupported tag <${tag}>`);
     if (closing) {
       assert.strictEqual(stack.pop(), tag, `unbalanced </${tag}>`);
     } else {
-      assert.ok(!(tag === 'a' && stack.includes('pre')), 'a link inside <pre>');
+      assert.ok(!(tag === 'a' && stack.includes('code')), 'a link inside <code>');
       stack.push(tag);
+      entities++;
     }
   }
   assert.deepStrictEqual(stack, [], 'unclosed tags');
+  // Telegram drops the formatting past 100 entities in a message
+  assert.ok(entities <= 100, `too many entities: ${entities}`);
   assert.ok(visibleLength(html) <= 4096, `too long: ${visibleLength(html)}`);
 }
 
+// The aligned rows: one inline <code> per line
 function preLines(html) {
-  return [...html.matchAll(/<pre>([\s\S]*?)<\/pre>/g)].flatMap((m) =>
-    m[1].replace(/&(lt|gt|amp);/g, '_').split('\n')
+  return [...html.matchAll(/<code>([^<]*)<\/code>/g)].map((m) =>
+    m[1].replace(/&(lt|gt|amp);/g, '_')
   );
 }
 
@@ -94,7 +100,8 @@ test('views carry a footer with the escaped requester, and Refresh/Menu buttons'
   );
   assert.match(epoch.text, /Skip rate +0\.83%/);
   assert.match(epoch.text, /cluster +0\.08%/);
-  assert.match(epoch.text, /Voting +99\.91%\n {2}cluster +99\.81%/);
+  assert.match(epoch.text, /Voting +99\.91%<\/code>\n<code> {2}cluster +99\.81%/);
+  assert.strictEqual(preLines(epoch.text).length, 9);
   for (const line of preLines(epoch.text)) {
     assert.ok(line.length <= 30, `row too wide for a phone: "${line}"`);
   }
@@ -187,13 +194,13 @@ test('rewards: income so far and projected, the VAT taken off', () => {
   ).text;
   assertValidTelegramHtml(text);
   // So far: 0.5 + 2 × 0.0776 + 20 × 5% - 0.8 = 0.8552
-  assert.match(text, /Accrued so far<\/b>\n<pre>Block rewards +0\.5000 SOL/);
+  assert.match(text, /Accrued so far<\/b>\n<code>Block rewards +0\.5000 SOL<\/code>/);
   assert.match(text, /MEV share +0\.1552 SOL/);
   assert.match(text, /Inflation share +1\.0000 SOL/);
   assert.match(text, /VAT +−0\.8000 SOL/);
   assert.match(text, /Net +0\.8552 SOL/);
   // Projected: 1 + 4 × 0.0776 + 40 × 5% - 0.8 = 2.5104
-  assert.match(text, /Projected at epoch end<\/b>\n<pre>Block rewards +1\.00 SOL/);
+  assert.match(text, /Projected at epoch end<\/b>\n<code>Block rewards +1\.00 SOL<\/code>/);
   assert.match(text, /Net +2\.51 SOL/);
   assert.match(text, /MEV: 7\.76% of 2\.0000 SOL tips\. Inflation: 5% of 20\.0000 SOL/);
   assert.match(text, /Jito BAM boost not included/);
@@ -225,7 +232,7 @@ test('health: values and n/a for what could not be read', () => {
   assert.match(text, /Block rev\. comm\. +100%/);
   assert.match(text, /MEV commission +8%/);
   assert.match(text, /Version +n\/a/);
-  assert.match(text, /VAT funds +11\.4165 SOL\n {2}covers +14 epochs/);
+  assert.match(text, /VAT funds +11\.4165 SOL<\/code>\n<code> {2}covers +14 epochs/);
   assert.match(text, /VAT: 0\.8 SOL burned from the vote account each epoch/);
   assert.doesNotMatch(text, /Top up|Root|fee/i);
   for (const line of preLines(text)) {

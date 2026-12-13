@@ -1,6 +1,6 @@
 // Pure HTML renderers for the dashboard views (Telegram parse_mode HTML), kept free of I/O so
-// they can be tested. Telegram rules they follow: only <b>, <i>, <a>, <pre>, <blockquote> tags,
-// no link inside <pre>, few links per message, and at most 4096 visible characters.
+// they can be tested. Telegram rules they follow: only <b>, <i>, <a>, <code>, <blockquote> tags,
+// no link inside <code>, few links, at most 100 entities and 4096 visible characters.
 
 const { formatSeconds } = require('./lib');
 
@@ -80,14 +80,16 @@ const slotLink = (slot) =>
 const addressLink = (address, text) =>
   `<a href="https://explorer.solana.com/address/${address}">${escapeHtml(text)}</a>`;
 
-// Aligned "label   value" rows in one <pre> block (a single entity, whatever the row count)
+// Aligned "label   value" rows, one inline <code> per line. Not a <pre> block: Telegram draws a
+// copy button over its top-right corner, on top of the first right-aligned value. Each line is an
+// entity, and a message keeps its formatting up to 100 of them (the Rewards view uses ~25).
 function rows(pairs) {
   const lines = pairs.filter(Boolean).map(([label, value]) => {
     const left = String(label);
     const right = String(value);
     return left + ' '.repeat(Math.max(ROW_WIDTH - left.length - right.length, 1)) + right;
   });
-  return `<pre>${escapeHtml(lines.join('\n'))}</pre>`;
+  return lines.map((line) => `<code>${escapeHtml(line)}</code>`).join('\n');
 }
 
 const menuKeyboard = () => ({
