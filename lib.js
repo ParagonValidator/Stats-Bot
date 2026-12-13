@@ -84,33 +84,34 @@ function createRewardsTracker({ concurrency = 5 } = {}) {
     throw new Error('The epoch kept changing while reading the leader schedule');
   }
 
-  // Leader slots and produced blocks from the epoch start to lastSlot, or null if unavailable
-  async function readProduction(connection, identity, firstSlot, lastSlot) {
-    if (lastSlot < firstSlot) {
-      return { leaderSlots: 0, blocksProduced: 0 };
-    }
+  // Leader slots and produced blocks this epoch so far, and the last slot that count covers
+  // (production null if unavailable). Asked without a range: some RPCs refuse ranges over ~5,000
+  // slots, and the epoch-to-date answer names the slots it counted in value.range.
+  async function readProduction(connection, identity, firstSlot) {
     try {
-      const res = await connection.getBlockProduction({ identity, range: { firstSlot, lastSlot } });
+      const res = await connection.getBlockProduction({ identity });
+      const range = res.value.range;
+      if (range && range.firstSlot !== firstSlot) {
+        // The epoch changed between the two calls: this count is for another epoch
+        return { production: null, lastSlot: undefined };
+      }
       const [leaderSlots, blocksProduced] = res.value.byIdentity[identity] || [0, 0];
-      return { leaderSlots, blocksProduced };
+      return { production: { leaderSlots, blocksProduced }, lastSlot: range?.lastSlot };
     } catch (e) {
       console.log(`getBlockProduction failed: ${e?.message}`);
-      return null;
+      return { production: null, lastSlot: undefined };
     }
   }
 
   async function collect(connection, identity) {
     const { epochInfo, leaderSlots } = await readEpoch(connection, identity);
     const baseSlot = epochInfo.absoluteSlot - epochInfo.slotIndex;
+    const { production, lastSlot } = await readProduction(connection, identity, baseSlot);
+    // Our past slots, up to the last one the production count covers so the two match
+    const lastPastSlot = Number.isInteger(lastSlot) ? lastSlot : epochInfo.absoluteSlot - 1;
     const pastSlots = leaderSlots
       .map((slotIndex) => slotIndex + baseSlot)
-      .filter((slot) => slot < epochInfo.absoluteSlot);
-    const production = await readProduction(
-      connection,
-      identity,
-      baseSlot,
-      epochInfo.absoluteSlot - 1
-    );
+      .filter((slot) => slot <= lastPastSlot);
 
     while (inFlight) {
       await inFlight;

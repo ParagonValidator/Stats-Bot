@@ -5,20 +5,50 @@ const { createRewardsTracker } = require('../lib');
 const ID = 'Identity1111';
 
 // Fake RPC: epoch 5 starts at slot 1000; leader slots at indexes 10, 20, 30 and 200
-function fakeConnection({ absoluteSlot = 1100, epoch = 5, blocks = {}, production } = {}) {
-  const state = { absoluteSlot, epoch, blocks, production, getBlockCalls: [], epochInfoCalls: 0 };
+// production: [leaderSlots, blocksProduced]; productionLastSlot: the last slot it counts (the
+// epoch-to-date answer reports it in value.range); refuseRanges: like an RPC that caps ranges.
+function fakeConnection({
+  absoluteSlot = 1100,
+  epoch = 5,
+  blocks = {},
+  production,
+  productionLastSlot,
+  refuseRanges = false,
+} = {}) {
+  const state = {
+    absoluteSlot,
+    epoch,
+    blocks,
+    production,
+    productionLastSlot,
+    refuseRanges,
+    getBlockCalls: [],
+    epochInfoCalls: 0,
+  };
   state.connection = {
     getEpochInfo: async () => {
       state.epochInfoCalls++;
       const e = typeof state.epoch === 'function' ? state.epoch(state.epochInfoCalls) : state.epoch;
       const base = e === 5 ? 1000 : 2000;
       const slot = e === 5 ? state.absoluteSlot : 2050;
+      state.chain = { base, slot };
       return { epoch: e, absoluteSlot: slot, slotIndex: slot - base };
     },
     getLeaderSchedule: async () => ({ [ID]: [10, 20, 30, 200] }),
-    getBlockProduction: async () => {
+    getBlockProduction: async (config = {}) => {
       if (state.production instanceof Error) throw state.production;
-      return { value: { byIdentity: state.production ? { [ID]: state.production } : {} } };
+      if (config.range && state.refuseRanges) {
+        throw new Error('403 Forbidden: Your IP or provider is blocked from this endpoint');
+      }
+      // The epoch the chain is in when asked, like getEpochInfo
+      const { base, slot } = state.chain;
+      const lastSlot = config.range?.lastSlot ?? state.productionLastSlot ?? slot - 1;
+      return {
+        value: {
+          byIdentity: state.production ? { [ID]: state.production } : {},
+          range: { firstSlot: config.range?.firstSlot ?? base, lastSlot },
+        },
+      };
     },
     getBlock: async (slot) => {
       state.getBlockCalls.push(slot);
@@ -125,4 +155,43 @@ test('an epoch change while reading the leader schedule is retried, not mixed', 
     r.results.map((x) => x.slot),
     [2010, 2020, 2030]
   );
+});
+
+test('an RPC that refuses block production ranges still gets the epoch-to-date count', async () => {
+  // Seen on a provider capping ranges near 5,000 slots: the epoch-to-date range is refused
+  const rpc = fakeConnection({
+    production: [3, 2],
+    blocks: { 1020: 'skipped' },
+    refuseRanges: true,
+  });
+  const tracker = createRewardsTracker();
+  const result = await tracker.collect(rpc.connection, ID);
+  assert.deepStrictEqual(result.production, { leaderSlots: 3, blocksProduced: 2 });
+  assert.strictEqual(result.skippedConsistent, true);
+  // The skipped slot was confirmed, so it is cached too
+  rpc.getBlockCalls.length = 0;
+  await tracker.collect(rpc.connection, ID);
+  assert.deepStrictEqual(rpc.getBlockCalls, []);
+});
+
+test('blocks are fetched up to the last slot the production count covers', async () => {
+  // The count covers slots up to 1025 while the epoch info is already at 1100
+  const rpc = fakeConnection({ production: [2, 2], productionLastSlot: 1025 });
+  const tracker = createRewardsTracker();
+  const result = await tracker.collect(rpc.connection, ID);
+  assert.deepStrictEqual(statuses(result), ['1010:produced', '1020:produced']);
+  assert.strictEqual(result.skippedConsistent, true);
+});
+
+test('a production count from another epoch (boundary between calls) is not used', async () => {
+  const rpc = fakeConnection({ production: [3, 3] });
+  const tracker = createRewardsTracker();
+  const getBlockProduction = rpc.connection.getBlockProduction;
+  rpc.connection.getBlockProduction = async (config) => {
+    const res = await getBlockProduction(config);
+    return { value: { ...res.value, range: { firstSlot: 2000, lastSlot: 2010 } } };
+  };
+  const result = await tracker.collect(rpc.connection, ID);
+  assert.strictEqual(result.production, null);
+  assert.deepStrictEqual(statuses(result), ['1010:produced', '1020:produced', '1030:produced']);
 });
